@@ -1,7 +1,7 @@
 /* ===== APP PART 4: rendering, charts, init ===== */
-const TABS = [['plan', 'AI Grid Plan'], ['cmd', 'Command'], ['mkt', 'Market & Order Flow'], ['fc', 'AI Price Range'], ['grid', 'Grid & Simulator'], ['rec', 'AI Recommendation'], ['opt', 'Options Flow'], ['hedge', 'Hedge Optimiser'],
+const TABS = [['gex', 'GEX Board'], ['plan', 'AI Grid Plan'], ['cmd', 'Command'], ['mkt', 'Market & Order Flow'], ['fc', 'AI Price Range'], ['grid', 'Grid & Simulator'], ['rec', 'AI Recommendation'], ['opt', 'Options Flow'], ['hedge', 'Hedge Optimiser'],
   ['pnl', 'P&L & Round Trips'], ['risk', 'Risk'], ['intel', 'GAI · MAP · Intelligence'], ['bt', 'Backtest'], ['ml', 'Model Performance'], ['logs', 'Journal & Logs']];
-let ACTIVE = 'plan';
+let ACTIVE = 'gex';
 const panel = (title, body, right = '') => `<section class="panel"><h3>${title}<span>${right}</span></h3><div class="pb">${body}</div></section>`;
 const kpi = (l, v) => `<div class="kpi"><span>${l}</span><b>${v}</b></div>`;
 const tbl = (head, rows, cls = '') => `<div class="scroll ${cls}"><table><thead><tr>${head.map(h => `<th>${h}</th>`).join('')}</tr></thead><tbody>${rows.join('')}</tbody></table></div>`;
@@ -279,8 +279,8 @@ function R_logs() {
 function renderLogs() { const el = $('log'); if (el) el.innerHTML = S.logs.slice(0, 300).map(l => `<span class="${l.lvl === 'err' ? 'dn' : l.lvl === 'warn' ? 'wa' : l.lvl === 'fill' ? 'bl' : 'mu'}">${new Date(l.t).toLocaleTimeString('en-GB')}  ${esc(l.msg)}</span>`).join('\n'); }
 
 /* ---------- render loop ---------- */
-const RENDER = { plan: R_plan, cmd: R_cmd, mkt: R_mkt, fc: R_fc, grid: R_grid, rec: R_rec, opt: R_opt, hedge: R_hedge, pnl: R_pnl, risk: R_risk, intel: R_intel, bt: R_bt, ml: R_ml, logs: R_logs };
-const STATIC_TABS = new Set(['hedge', 'intel', 'bt', 'rec', 'grid', 'plan']); // re-render less often (have inputs)
+const RENDER = { gex: R_gex, plan: R_plan, cmd: R_cmd, mkt: R_mkt, fc: R_fc, grid: R_grid, rec: R_rec, opt: R_opt, hedge: R_hedge, pnl: R_pnl, risk: R_risk, intel: R_intel, bt: R_bt, ml: R_ml, logs: R_logs };
+const STATIC_TABS = new Set(['hedge', 'intel', 'bt', 'rec', 'grid', 'plan', 'gex']); // re-render less often (have inputs)
 let lastStatic = 0;
 function renderActive(force = true) {
   const main = $('main'); if (!S.cfg) return;
@@ -358,6 +358,7 @@ function init() {
   setInterval(() => { if (S.sim) computeHits(); }, 15000);
   setInterval(() => runRecommendation(), 60000);
   setInterval(async () => { await loadFeed(); await buildPlan(); }, 60000);
+  setInterval(() => loadBoard().then(() => { if (ACTIVE === 'gex') renderActive(false); }), 30000); loadBoard(true).then(() => renderActive());
   setInterval(() => runML().then(buildPlan), 15 * 60000);
   setInterval(() => refreshOptions(false), 30000);
   setInterval(() => { pollExt('GAI'); pollExt('MAP'); }, 60000);

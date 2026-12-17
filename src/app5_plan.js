@@ -80,7 +80,7 @@ function R_plan() {
   const feedPill = !FEEDCFG.base ? '<span class="pill warn">ENGINE FEED NOT SET</span>' : f?.error ? `<span class="pill stale">FEED ERROR</span>` : f ? `<span class="pill live">FEED ${ago(Date.parse(f.at))}</span>` : '<span class="pill off">loading</span>';
   if (!p || p.error) return panel('AI grid plan — ' + S.sym, ctl + `<div class="note w">${esc(p?.error || 'building…')}</div>`, feedPill);
   const b = p.bias, col = b === 'LONG' ? 'up' : b === 'SHORT' ? 'dn' : 'wa'; const hz = p.hz; const m = mid();
-  const head = `<div class="kpis">${kpi('Bias (GEX rule)', `<span class="${col}">${b}</span>`)}${kpi('GEX score', p.gex != null ? sgn(p.gex, 3) : '—')}${kpi('Start grid at (anchor)', fp(p.cfg.anchor))}${kpi('Initial inventory', p.initialQty ? `<span class="${col}">${p.initialQty > 0 ? 'BUY' : 'SELL'} ${Math.abs(p.initialQty)} sh</span>` : 'flat')}
+  const head = `<div class="kpis">${kpi('Direction (GEX rule)', `<span class="${col}">${b === 'LONG' ? 'NET LONG' : b === 'SHORT' ? 'NET SHORT' : 'NEUTRAL'}</span>`)}${kpi('GEX score', p.gex != null ? sgn(p.gex, 3) : '—')}${kpi('Start grid at (anchor)', fp(p.cfg.anchor))}${kpi('Initial inventory', p.initialQty ? `<span class="${col}">${p.initialQty > 0 ? 'BUY' : 'SELL'} ${Math.abs(p.initialQty)} sh</span>` : 'flat')}
     ${kpi(`Predicted upside (${hz.label}, 90%)`, `${fp(hz.hi)} <span class="mu">${sgn((hz.hi / m - 1) * 100, 2)}%</span>`)}${kpi(`Predicted downside (${hz.label}, 90%)`, `${fp(hz.lo)} <span class="mu">${sgn((hz.lo / m - 1) * 100, 2)}%</span>`)}
     ${kpi('Stop grid ABOVE', fp(p.upper))}${kpi('Stop grid BELOW', fp(p.lower))}${kpi('Conviction', pct(p.conviction, 0))}${kpi('MAP terrain', p.terrain)}</div>
     <div class="note">Range source: ${esc(hz.src)} · GEX source: ${esc(p.gexSrc)}${f?.map ? ` · walls C ${f.map.callWall} / P ${f.map.putWall} · flip ${fmt(f.map.flip, 2)}` : ''}</div>`;
@@ -121,3 +121,59 @@ function R_mlx() { // ML section appended to Model Performance tab
   const imp = m.models[12] && !m.models[12].error ? m.models[12].importance.slice(0, 10).map(([k, v]) => `<tr><td>${k}</td><td><div class="bar"><i style="width:${(v * 100).toFixed(0)}%;background:var(--ac)"></i></div></td><td>${pct(v, 0)}</td></tr>`) : [];
   return `<div class="cols">${panel('Gradient-boosted quantile + direction models (walk-forward, conformal)', tbl(['Horizon', 'Champion', 'Pinball GBM ×1e4', 'Pinball baseline', 'Cov 90% GBM/base', 'Cov 80% GBM/base', 'Dir AUC', 'Brier skill', 'Direction'], rows) + `<div class="note">Data: ${esc(m.src)} · ${m.n} samples · trained ${ago(S.mlT)}. Train 60% / calibrate 20% / test 20% (time-ordered, no shuffling). GBM must beat the volatility baseline on test pinball AND stay calibrated to become champion; direction is used only if AUC > 0.53 and Brier beats climatology. GEX/MAP/GAI history features join once the engine has logged ~60 sessions.</div>`)}${panel('What the 1h model relies on (feature importance)', tbl(['Feature', '', 'Share'], imp))}</div>`;
 }
+
+/* ===== GEX Board: every engine ticker — GEX, direction, range, grid parameters ===== */
+S.board = { rows: [], at: 0, busy: false, err: null };
+async function loadBoard(force = false) {
+  if (!FEEDCFG.base) { S.board.err = 'Engine feed URL not set'; return; }
+  if (S.board.busy || (!force && Date.now() - S.board.at < 90e3)) return;
+  S.board.busy = true; const b = FEEDCFG.base.replace(/\/$/, ''), tq = `t=${Math.floor(Date.now() / 30000)}`;
+  try {
+    const ir = await fetch(`${b}/index.json?${tq}`); const idx = await ir.json(); if (idx.error) throw new Error(idx.error);
+    const syms = (idx.tickers || []).map(x => x.symbol); const out = []; let i = 0;
+    await Promise.all(Array.from({ length: 5 }, async () => { while (i < syms.length) { const s = syms[i++]; try { const r = await fetch(`${b}/${s}.json?${tq}`); if (r.ok) out.push(await r.json()); } catch { } } }));
+    S.board = { rows: out, at: Date.now(), feedAt: idx.at, spy: idx.spy, errors: idx.errors, busy: false, err: null };
+  } catch (e) { S.board.err = e.message; S.board.busy = false; }
+}
+function boardPlan(f) {
+  const thr = +store.get('gexThr', 0.1); const u = (S.universe || []).find(x => x.name === f.symbol);
+  const live = f.symbol === S.sym && mid() ? mid() : null; const spot = live || f.spot;
+  const ivPct = f.iv?.front ?? f.iv?.mid ?? f.iv?.back; const ivA = ivPct ? ivPct / 100 : null;
+  const H = 4, sig = ivA ? ivA * Math.sqrt(H / (252 * 6.5)) : null; // options-implied σ over a 4-hour grid horizon
+  if (!sig) return { spot, err: 'no ATM IV' };
+  const lo = spot * Math.exp(-1.645 * sig), hi = spot * Math.exp(1.645 * sig);
+  const szDec = u?.szDec ?? 3, tick = hlTick(spot, szDec), lot = Math.pow(10, -szDec);
+  const sized = !needSizes();
+  const p = Q.planGrid({ spot, gex: f.gex?.norm ?? null, gexThr: thr, sigmaH: sig, horizonLabel: '4h', range: { lo, hi }, map: f.map, flow: f.flow, gai: f.gai,
+    maxLong: sized ? S.cfg.maxL || 0 : 0, maxShort: sized ? (S.cfg.short === '0' ? 0 : S.cfg.maxS || 0) : 0, makerFee: S.cfg.maker / 100, slipBp: S.cfg.slip, advBp: S.cfg.adv, tick, lot });
+  return { spot, lo, hi, sig, ivA, p, sized, live: !!live };
+}
+function openPlanFor(sym) { ACTIVE = 'plan'; [...$('nav').children].forEach(b => b.classList.toggle('on', b.dataset.t === 'plan')); if (sym !== S.sym) switchSym(sym); else renderActive(); }
+function R_gex() {
+  const B = S.board; const thr = +store.get('gexThr', 0.1);
+  const ctl = `<div class="row"><label style="width:150px">Show<select id="gb_f"><option value="all">all tickers</option><option value="pos">positive GEX (net long)</option><option value="neg">negative GEX (net short)</option><option value="neu">neutral</option></select></label>
+    <label style="width:170px">Sort by<select id="gb_s"><option value="gex">GEX score (high→low)</option><option value="abs">|GEX| strength</option><option value="rvol">RVOL</option><option value="sym">ticker</option></select></label>
+    <label style="width:120px">GEX threshold ±<input id="gb_thr" type="number" step="0.01" value="${thr}" onchange="store.set('gexThr', +this.value); renderActive()"></label>
+    <button class="pri" onclick="loadBoard(true).then(renderActive)">Refresh</button><span class="mu">${B.at ? 'engine data ' + ago(Date.parse(B.feedAt)) + ' · loaded ' + ago(B.at) : ''}</span></div>`;
+  if (B.err && !B.rows.length) return panel('GEX Board — direction, range & grid parameters', ctl + `<div class="note w">${esc(B.err)}. The board fills in once the <b>mm-engine</b> GitHub workflow has run (GitHub → mm-terminal → Actions → mm-engine → Run workflow).</div>`);
+  if (!B.rows.length) return panel('GEX Board — direction, range & grid parameters', ctl + '<div class="note">loading engine data…</div>');
+  const fsel = $('gb_f')?.value || 'all', ssel = $('gb_s')?.value || 'gex';
+  let rows = B.rows.map(f => ({ f, g: f.gex?.norm ?? null, bp: boardPlan(f) }));
+  const dirOf = g => g == null ? 'NEUTRAL' : g >= thr ? 'NET LONG' : g <= -thr ? 'NET SHORT' : 'NEUTRAL';
+  const nPos = rows.filter(r => dirOf(r.g) === 'NET LONG').length, nNeg = rows.filter(r => dirOf(r.g) === 'NET SHORT').length, nNeu = rows.length - nPos - nNeg;
+  rows = rows.filter(r => fsel === 'all' || (fsel === 'pos' && dirOf(r.g) === 'NET LONG') || (fsel === 'neg' && dirOf(r.g) === 'NET SHORT') || (fsel === 'neu' && dirOf(r.g) === 'NEUTRAL'));
+  rows.sort((a, b) => ssel === 'sym' ? a.f.symbol.localeCompare(b.f.symbol) : ssel === 'abs' ? Math.abs(b.g ?? 0) - Math.abs(a.g ?? 0) : ssel === 'rvol' ? (b.f.flow?.rvol5 ?? 0) - (a.f.flow?.rvol5 ?? 0) : (b.g ?? -9) - (a.g ?? -9));
+  const d2 = x => x == null || !isFinite(x) ? '—' : fmt(x, x >= 100 ? 2 : x >= 10 ? 2 : 3);
+  const tr = rows.map(({ f, g, bp }) => { const dir = dirOf(g), dc = dir === 'NET LONG' ? 'up' : dir === 'NET SHORT' ? 'dn' : 'wa'; const p = bp.p;
+    const sh = q => bp.sized ? fmt(q, q >= 10 ? 0 : 2) : '—';
+    return `<tr${f.symbol === S.sym ? ' class="hl"' : ''}><td><b>${f.symbol}</b></td><td>${d2(bp.spot)}${bp.live ? ' <span class="up">●</span>' : ''}</td><td class="${g > 0 ? 'up' : g < 0 ? 'dn' : ''}"><b>${g == null ? '—' : (g > 0 ? '+' : '') + g.toFixed(3)}</b></td><td class="${dc}"><b>${dir}</b></td>
+      <td>${f.map?.terrain || '—'}</td><td>${d2(f.map?.putWall)}</td><td>${d2(f.map?.flip)}</td><td>${d2(f.map?.callWall)}</td>
+      ${bp.err ? `<td colspan="8" class="mu">${bp.err}</td>` : `<td>${d2(bp.lo)} – ${d2(bp.hi)}</td><td>${d2(p.lower)} – ${d2(p.upper)}</td><td>${p.step.toFixed(3)}%</td><td>${p.target.toFixed(3)}%</td>
+      <td>${p.nBid} × ${sh(p.qBid)}</td><td>${p.nAsk} × ${sh(p.qAsk)}</td><td class="${dc}">${!bp.sized ? '—' : p.initialQty > 0 ? 'BUY ' + sh(p.initialQty) : p.initialQty < 0 ? 'SELL ' + sh(-p.initialQty) : 'flat'}</td><td>${pct(p.conviction, 0)}</td>`}
+      <td>${f.flow?.rvol5 != null ? fmt(f.flow.rvol5, 2) + '×' : '—'}</td><td>${f.gai ? (f.gai.up?.verdict || '—') + ' / ' + (f.gai.down?.verdict || '—') : '—'}</td><td>${ivA_(bp)}</td>
+      <td><button onclick="openPlanFor('${f.symbol}')">Plan ▸</button></td></tr>`; });
+  const kp = `<div class="kpis">${kpi('Positive GEX → NET LONG', `<span class="up">${nPos}</span>`)}${kpi('Negative GEX → NET SHORT', `<span class="dn">${nNeg}</span>`)}${kpi('Neutral (|GEX| < ' + thr + ')', `<span class="wa">${nNeu}</span>`)}${kpi('SPY (engine)', B.spy ? `${fmt(B.spy.last, 2)} <span class="${B.spy.chg >= 0 ? 'up' : 'dn'}">${sgn(B.spy.chg, 2)}%</span>` : '—')}${kpi('Tickers', B.rows.length)}${kpi('US session', Q.usSession())}</div>`;
+  return panel('GEX Board — direction, range & grid parameters', ctl + kp + tbl(['Ticker', 'Spot', 'GEX score', 'Direction', 'MAP', 'Put wall', 'Gamma flip', 'Call wall', 'Range 4h (90%)', 'Grid bottom – top', 'Step', 'Target', 'Bids × sh', 'Asks × sh', 'Start with', 'Conviction', 'RVOL', 'GAI up/down', 'ATM IV', ''], tr)
+    + `<div class="note">Direction = your rule: GEX ≥ +${thr} NET LONG (buy at the start; asks sell it higher, bids buy back lower) · GEX ≤ −${thr} NET SHORT (mirror) · otherwise NEUTRAL (two-sided grid + options hedge). Range = options-implied 4-hour 90% band (front ATM IV), capped by the put/call walls. Step widens with σ, RVOL and amplified (negative-gamma) MAP; conviction (initial size) rises with GAI SETUP, tape and order flow that agree. ${needSizes() ? '<b class="wa">Share columns fill in once you enter max long / max short inventory in the config panel.</b>' : `Sizes use your max inventory (long ${S.cfg.maxL}, short ${S.cfg.short === '0' ? 0 : S.cfg.maxS}).`} Tap <b>Plan ▸</b> for the full plan with P&L, ML ranges and hedge, then <b>Approve</b> to start the grid.</div>`);
+}
+const ivA_ = bp => bp.ivA ? pct(bp.ivA, 1) : '—';
