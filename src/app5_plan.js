@@ -63,6 +63,7 @@ function approvePlan() {
   S.planApproved = { t: Date.now(), sym: S.sym, bias: p.bias, upper: p.upper, lower: p.lower, initialQty: p.initialQty, anchor: p.cfg.anchor }; store.set('planApproved', S.planApproved);
   if (S.cfg.mode === 'paper' && S.paper && side) { const px = side === 'BUY' ? S.mkt.ask : S.mkt.bid; const L = S.paper.ledger; L.fill(side.toLowerCase(), Math.abs(p.initialQty), px, Date.now(), { liquidity: 'taker', slipBp: S.cfg.slip, tag: 'INITIAL' });
     S.paper.events.push({ k: 'f', side: side.toLowerCase(), qty: Math.abs(p.initialQty), px, t: Date.now(), liq: 'taker', slip: S.cfg.slip, tag: 'INITIAL' }); persistPaper(); log(`PAPER INITIAL ${side} ${Math.abs(p.initialQty)} @ ${fp(px)} (GEX bias ${p.bias})`, 'fill'); }
+  if (confirm('Start the 5-second Grid Monitor for this grid now? (OK = running here in paper / your bot; you can change it on the Grid Monitor tab)')) { setMon(S.cfg.mode === 'paper' ? 'paper' : 'external'); }
   log(`AI grid plan APPROVED by user: ${p.bias}, step ${p.step.toFixed(3)}%, range ${fp(p.lower)}–${fp(p.upper)}`);
 }
 /* grid stop: outside the approved range, stop adding inventory (no automatic liquidation) */
@@ -137,7 +138,7 @@ async function loadBoard(force = false) {
 }
 function boardPlan(f) {
   const thr = +store.get('gexThr', 0.1); const u = (S.universe || []).find(x => x.name === f.symbol);
-  const live = f.symbol === S.sym && mid() ? mid() : null; const spot = live || f.spot;
+  const live = f.symbol === S.sym && mid() ? mid() : null; const spot = live || f.spot; const etf = ['SPY', 'QQQ', 'IWM'].includes(f.symbol);
   const ivPct = f.iv?.front ?? f.iv?.mid ?? f.iv?.back; const ivA = ivPct ? ivPct / 100 : null;
   const H = 4, sig = ivA ? ivA * Math.sqrt(H / (252 * 6.5)) : null; // options-implied σ over a 4-hour grid horizon
   if (!sig) return { spot, err: 'no ATM IV' };
@@ -146,7 +147,7 @@ function boardPlan(f) {
   const sized = !needSizes();
   const p = Q.planGrid({ spot, gex: f.gex?.norm ?? null, gexThr: thr, sigmaH: sig, horizonLabel: '4h', range: { lo, hi }, map: f.map, flow: f.flow, gai: f.gai,
     maxLong: sized ? S.cfg.maxL || 0 : 0, maxShort: sized ? (S.cfg.short === '0' ? 0 : S.cfg.maxS || 0) : 0, makerFee: S.cfg.maker / 100, slipBp: S.cfg.slip, advBp: S.cfg.adv, tick, lot });
-  return { spot, lo, hi, sig, ivA, p, sized, live: !!live };
+  return { spot, lo, hi, sig, ivA, p, sized, live: !!live, etf };
 }
 function openPlanFor(sym) { ACTIVE = 'plan'; [...$('nav').children].forEach(b => b.classList.toggle('on', b.dataset.t === 'plan')); if (sym !== S.sym) switchSym(sym); else renderActive(); }
 function R_gex() {
@@ -162,18 +163,105 @@ function R_gex() {
   const dirOf = g => g == null ? 'NEUTRAL' : g >= thr ? 'NET LONG' : g <= -thr ? 'NET SHORT' : 'NEUTRAL';
   const nPos = rows.filter(r => dirOf(r.g) === 'NET LONG').length, nNeg = rows.filter(r => dirOf(r.g) === 'NET SHORT').length, nNeu = rows.length - nPos - nNeg;
   rows = rows.filter(r => fsel === 'all' || (fsel === 'pos' && dirOf(r.g) === 'NET LONG') || (fsel === 'neg' && dirOf(r.g) === 'NET SHORT') || (fsel === 'neu' && dirOf(r.g) === 'NEUTRAL'));
-  rows.sort((a, b) => ssel === 'sym' ? a.f.symbol.localeCompare(b.f.symbol) : ssel === 'abs' ? Math.abs(b.g ?? 0) - Math.abs(a.g ?? 0) : ssel === 'rvol' ? (b.f.flow?.rvol5 ?? 0) - (a.f.flow?.rvol5 ?? 0) : (b.g ?? -9) - (a.g ?? -9));
+  const etfFirst = (a, b) => (['SPY', 'QQQ', 'IWM'].includes(b.f.symbol) ? 1 : 0) - (['SPY', 'QQQ', 'IWM'].includes(a.f.symbol) ? 1 : 0);
+  rows.sort((a, b) => etfFirst(a, b) || 0); rows.sort((a, b) => etfFirst(a, b) || (ssel === 'sym' ? a.f.symbol.localeCompare(b.f.symbol) : ssel === 'abs' ? Math.abs(b.g ?? 0) - Math.abs(a.g ?? 0) : ssel === 'rvol' ? (b.f.flow?.rvol5 ?? 0) - (a.f.flow?.rvol5 ?? 0) : (b.g ?? -9) - (a.g ?? -9)));
   const d2 = x => x == null || !isFinite(x) ? '—' : fmt(x, x >= 100 ? 2 : x >= 10 ? 2 : 3);
   const tr = rows.map(({ f, g, bp }) => { const dir = dirOf(g), dc = dir === 'NET LONG' ? 'up' : dir === 'NET SHORT' ? 'dn' : 'wa'; const p = bp.p;
     const sh = q => bp.sized ? fmt(q, q >= 10 ? 0 : 2) : '—';
-    return `<tr${f.symbol === S.sym ? ' class="hl"' : ''}><td><b>${f.symbol}</b></td><td>${d2(bp.spot)}${bp.live ? ' <span class="up">●</span>' : ''}</td><td class="${g > 0 ? 'up' : g < 0 ? 'dn' : ''}"><b>${g == null ? '—' : (g > 0 ? '+' : '') + g.toFixed(3)}</b></td><td class="${dc}"><b>${dir}</b></td>
+    return `<tr${f.symbol === S.sym ? ' class="hl"' : ''}><td><b>${f.symbol}</b>${bp.etf ? ' <span class="mu">index ETF · stock price</span>' : ''}</td><td>${d2(bp.spot)}${bp.live ? ' <span class="up">●</span>' : ''}</td><td class="${g > 0 ? 'up' : g < 0 ? 'dn' : ''}"><b>${g == null ? '—' : (g > 0 ? '+' : '') + g.toFixed(3)}</b></td><td class="${dc}"><b>${dir}</b></td>
       <td>${f.map?.terrain || '—'}</td><td>${d2(f.map?.putWall)}</td><td>${d2(f.map?.flip)}</td><td>${d2(f.map?.callWall)}</td>
       ${bp.err ? `<td colspan="8" class="mu">${bp.err}</td>` : `<td>${d2(bp.lo)} – ${d2(bp.hi)}</td><td>${d2(p.lower)} – ${d2(p.upper)}</td><td>${p.step.toFixed(3)}%</td><td>${p.target.toFixed(3)}%</td>
       <td>${p.nBid} × ${sh(p.qBid)}</td><td>${p.nAsk} × ${sh(p.qAsk)}</td><td class="${dc}">${!bp.sized ? '—' : p.initialQty > 0 ? 'BUY ' + sh(p.initialQty) : p.initialQty < 0 ? 'SELL ' + sh(-p.initialQty) : 'flat'}</td><td>${pct(p.conviction, 0)}</td>`}
       <td>${f.flow?.rvol5 != null ? fmt(f.flow.rvol5, 2) + '×' : '—'}</td><td>${f.gai ? (f.gai.up?.verdict || '—') + ' / ' + (f.gai.down?.verdict || '—') : '—'}</td><td>${ivA_(bp)}</td>
-      <td><button onclick="openPlanFor('${f.symbol}')">Plan ▸</button></td></tr>`; });
+      <td>${bp.etf ? '<span class="mu">regime</span>' : `<button onclick="openPlanFor('${f.symbol}')">Plan ▸</button>`}</td></tr>`; });
   const kp = `<div class="kpis">${kpi('Positive GEX → NET LONG', `<span class="up">${nPos}</span>`)}${kpi('Negative GEX → NET SHORT', `<span class="dn">${nNeg}</span>`)}${kpi('Neutral (|GEX| < ' + thr + ')', `<span class="wa">${nNeu}</span>`)}${kpi('SPY (engine)', B.spy ? `${fmt(B.spy.last, 2)} <span class="${B.spy.chg >= 0 ? 'up' : 'dn'}">${sgn(B.spy.chg, 2)}%</span>` : '—')}${kpi('Tickers', B.rows.length)}${kpi('US session', Q.usSession())}</div>`;
-  return panel('GEX Board — direction, range & grid parameters', ctl + kp + tbl(['Ticker', 'Spot', 'GEX score', 'Direction', 'MAP', 'Put wall', 'Gamma flip', 'Call wall', 'Range 4h (90%)', 'Grid bottom – top', 'Step', 'Target', 'Bids × sh', 'Asks × sh', 'Start with', 'Conviction', 'RVOL', 'GAI up/down', 'ATM IV', ''], tr)
+  return panel('GEX Board — direction, range & grid parameters', ctl + R_gexRegime() + kp + tbl(['Ticker', 'Spot', 'GEX score', 'Direction', 'MAP', 'Put wall', 'Gamma flip', 'Call wall', 'Range 4h (90%)', 'Grid bottom – top', 'Step', 'Target', 'Bids × sh', 'Asks × sh', 'Start with', 'Conviction', 'RVOL', 'GAI up/down', 'ATM IV', ''], tr)
     + `<div class="note">Direction = your rule: GEX ≥ +${thr} NET LONG (buy at the start; asks sell it higher, bids buy back lower) · GEX ≤ −${thr} NET SHORT (mirror) · otherwise NEUTRAL (two-sided grid + options hedge). Range = options-implied 4-hour 90% band (front ATM IV), capped by the put/call walls. Step widens with σ, RVOL and amplified (negative-gamma) MAP; conviction (initial size) rises with GAI SETUP, tape and order flow that agree. ${needSizes() ? '<b class="wa">Share columns fill in once you enter max long / max short inventory in the config panel.</b>' : `Sizes use your max inventory (long ${S.cfg.maxL}, short ${S.cfg.short === '0' ? 0 : S.cfg.maxS}).`} Tap <b>Plan ▸</b> for the full plan with P&L, ML ranges and hedge, then <b>Approve</b> to start the grid.</div>`);
 }
 const ivA_ = bp => bp.ivA ? pct(bp.ivA, 1) : '—';
+
+/* ===== Market regime (SPY / QQQ / IWM GEX + breadth) ===== */
+function marketRegime() {
+  const rows = S.board.rows || []; const g = s => rows.find(r => r.symbol === s)?.gex?.norm ?? null;
+  const spy = g('SPY'), qqq = g('QQQ'), iwm = g('IWM'); const stocks = rows.filter(r => !['SPY', 'QQQ', 'IWM'].includes(r.symbol) && r.gex);
+  const breadth = stocks.length ? stocks.filter(r => r.gex.norm > 0).length / stocks.length : null;
+  let label = 'UNKNOWN', cls = 'mu';
+  if (spy != null) { if (spy > 0 && (breadth ?? 0.5) >= 0.5) { label = 'POSITIVE GAMMA — dealers dampen moves (grid-friendly, mean-reverting)'; cls = 'up'; }
+    else if (spy < 0 && (breadth ?? 0.5) < 0.5) { label = 'NEGATIVE GAMMA — dealers amplify moves (trend risk, wider grids / less size)'; cls = 'dn'; }
+    else { label = 'MIXED — index and single-name gamma disagree'; cls = 'wa'; } }
+  return { spy, qqq, iwm, breadth, label, cls, n: stocks.length };
+}
+
+/* ===== Grid Monitor: 5-second surveillance of an approved / running grid ===== */
+S.mon = store.get('mon', { status: 'off', sym: null, since: null }); S.monAlerts = []; S.monState = null; S.monStreak = {};
+const MON_LABEL = { off: 'NOT RUNNING', paper: 'RUNNING (paper, here)', external: 'RUNNING (my own bot / broker — monitor only)' };
+function setMon(status) {
+  if (status !== 'off' && !(S.planApproved && S.planApproved.sym === S.sym)) { alert('Approve a grid plan for ' + S.sym + ' first (AI Grid Plan → Approve).'); return; }
+  if (status === 'paper' && S.cfg.mode !== 'paper') { $('c_mode').value = 'paper'; applyCfg(false); }
+  S.mon = { status, sym: S.sym, since: status === 'off' ? null : Date.now(), gexAtStart: S.feed?.gex?.norm ?? S.plan?.gex ?? null, rrAtStart: S.opt.intel?.front?.rr25 ?? null, pcAtStart: S.opt.intel?.pcVol ?? null };
+  store.set('mon', S.mon); S.monAlerts = []; log(`Grid monitor: ${MON_LABEL[status]} for ${S.sym}`);
+  if (status !== 'off' && 'Notification' in window && Notification.permission === 'default') Notification.requestPermission().catch(() => {});
+  renderActive();
+}
+function monitorTick() {
+  const M = S.mon, A = S.planApproved; if (M.status === 'off' || !A || A.sym !== S.sym || M.sym !== S.sym) { S.monState = null; return; }
+  const px = mid(); if (!px) return; const dir = A.bias === 'LONG' ? 1 : A.bias === 'SHORT' ? -1 : 0; const of = S.of; const F = S.feed && !S.feed.error ? S.feed : null;
+  const pos = M.status === 'paper' && S.paper ? S.paper.ledger.position : null; const maxInv = dir >= 0 ? S.cfg.maxL : S.cfg.maxS;
+  const sig1h = S.fc[60]?.champion?.sigmaH || 0.005; const out = []; const add = (sev, code, msg, action) => out.push({ sev, code, msg, action });
+  const fl = x => fp(x);
+  // 1. range / walls / flip
+  if (px < A.lower) add(dir >= 0 ? 'EXIT' : 'INFO', 'below-range', `Price ${fl(px)} broke below the grid bottom ${fl(A.lower)}`, dir >= 0 ? (px <= A.lower * (1 - 0.5 * sig1h) ? `Stop all buying. Price is already through the hard stop ${fl(A.lower * (1 - 0.5 * sig1h))} — exit or hedge the long NOW. Don't average down.` : `Stop all buying. Exit or hedge the long; hard stop ${fl(A.lower * (1 - 0.5 * sig1h))}, exit on any bounce to ${fl(A.lower)}. Don't average down below the range.`) : 'Short grid fully covered — grid complete, stop.');
+  if (px > A.upper) add(dir <= 0 ? 'EXIT' : 'INFO', 'above-range', `Price ${fl(px)} broke above the grid top ${fl(A.upper)}`, dir <= 0 ? (px >= A.upper * (1 + 0.5 * sig1h) ? `Stop all selling. Price is already through the hard stop ${fl(A.upper * (1 + 0.5 * sig1h))} — cover the short NOW.` : `Stop all selling. Cover the short / hedge; hard stop ${fl(A.upper * (1 + 0.5 * sig1h))}, cover on any dip to ${fl(A.upper)}.`) : 'Long inventory fully distributed — grid complete, take profit, stop.');
+  if (F?.map?.flip) { const flip = F.map.flip; if (dir > 0 && px < flip && A.anchor >= flip) add('REDUCE', 'flip', `Price fell below the gamma flip ${fl(flip)} — dealers now amplify moves`, `Stop accumulating. Reduce to the initial size or less; exit remaining longs on a bounce back to ${fl(flip)}.`);
+    if (dir < 0 && px > flip && A.anchor <= flip) add('REDUCE', 'flip', `Price rose above the gamma flip ${fl(flip)}`, `Stop adding shorts; cover into a pullback toward ${fl(flip)}.`); }
+  if (F?.map?.putWall && dir > 0 && px < F.map.putWall) add('EXIT', 'putwall', `Put wall ${fl(F.map.putWall)} broken`, `Support failed — exit longs; don't re-buy until price reclaims ${fl(F.map.putWall)}.`);
+  if (F?.map?.callWall && dir < 0 && px > F.map.callWall) add('EXIT', 'callwall', `Call wall ${fl(F.map.callWall)} broken`, `Resistance failed — cover shorts above ${fl(F.map.callWall)}.`);
+  // 2. GEX / regime change since approval
+  const g = F?.gex?.norm; const thr = +store.get('gexThr', 0.1);
+  if (g != null && dir > 0 && g < 0) add('EXIT', 'gex-flip', `GEX turned negative (${g.toFixed(3)}; was ${M.gexAtStart != null ? M.gexAtStart.toFixed(3) : '—'} at start)`, 'Your NET LONG rule no longer holds — flatten the long, or switch to a neutral hedged grid.');
+  else if (g != null && dir > 0 && g < thr) add('REDUCE', 'gex-weak', `GEX weakened to ${g.toFixed(3)} (< +${thr})`, 'Stop accumulating; keep only take-profit sells working.');
+  if (g != null && dir < 0 && g > 0) add('EXIT', 'gex-flip', `GEX turned positive (${g.toFixed(3)})`, 'NET SHORT rule no longer holds — cover the short.');
+  // 3. order flow (live, 5-second)
+  if (of) { const against = of.score * dir < -40; S.monStreak.of = against ? (S.monStreak.of || 0) + 1 : 0;
+    if (dir && S.monStreak.of >= 3) add('REDUCE', 'flow', `Order flow strongly against the grid for ${S.monStreak.of * 5}s (score ${of.score.toFixed(0)}, ${of.flow5 < 0 ? 'sellers' : 'buyers'} aggressive, price ${pct(of.dP5, 2)} in 5m)`, dir > 0 ? `Pause bids (stop accumulating) until flow turns; next buy only at/below ${fl(px * (1 - sig1h))}.` : `Pause asks until flow turns.`);
+    if (of.withdraw < -0.35) add('REDUCE', 'liquidity', `Liquidity withdrawing: depth ±0.5% is ${pct(of.withdraw, 0)} vs 5-min average`, 'Widen spreads / cut size — gaps through your levels are likely.');
+    if (of.advSel != null && of.advSel > (S.cfg.target || 0.2) * 50) add('REDUCE', 'adverse', `Adverse selection ${of.advSel.toFixed(2)}bp per fill exceeds half your target`, 'Fills are toxic — widen the step or stop quoting.');
+    const pullAgainst = OF.wallEvents.filter(e => Date.now() - e.t < 60e3 && e.kind.startsWith('PULLED') && ((dir > 0 && e.side === 'bid') || (dir < 0 && e.side === 'ask'))).length;
+    if (pullAgainst >= 2) add('WATCH', 'spoof', `${pullAgainst} large ${dir > 0 ? 'bid' : 'ask'} walls pulled in the last minute`, 'Displayed support is not real — do not rely on it.'); }
+  // 4. inventory accumulation
+  if (pos != null && maxInv > 0) { const fill = Math.abs(pos) / maxInv; const adverseMove = (px - A.anchor) / A.anchor * dir;
+    if (fill >= 0.8 && adverseMove < -sig1h) add('EXIT', 'inventory', `Inventory ${fmt(Math.abs(pos), 0)} sh = ${pct(fill, 0)} of max while price is ${pct(-adverseMove, 2)} against you`, `Stop accumulation now. Exit ${fmt(Math.abs(pos) * 0.5, 0)} sh on any bounce to ${fl(A.anchor * (1 + 0.5 * adverseMove * dir))}; hard stop ${fl(px * (1 - dir * sig1h))}.`);
+    else if (fill >= 0.6) add('WATCH', 'inventory', `Inventory at ${pct(fill, 0)} of max`, 'Only take-profit orders should add value from here; consider hedging.'); }
+  // 5. options flow / positioning (engine, ~1–2 min) and GAI
+  const I = S.opt.intel; if (I?.front?.rr25 != null && M.rrAtStart != null && dir > 0 && I.front.rr25 - M.rrAtStart < -0.03) add('WATCH', 'skew', `Put skew steepened ${((I.front.rr25 - M.rrAtStart) * 100).toFixed(1)} vol pts since start`, 'Downside protection is being bought — tighten your stop / consider the hedge.');
+  if (I?.pcVol != null && M.pcAtStart != null && dir > 0 && I.pcVol > M.pcAtStart * 1.5 && I.pcVol > 1) add('WATCH', 'pc', `Put/call volume jumped to ${I.pcVol.toFixed(2)} (from ${M.pcAtStart.toFixed(2)})`, 'Bearish options activity — stop accumulating.');
+  const gai = dir > 0 ? F?.gai?.up?.verdict : dir < 0 ? F?.gai?.down?.verdict : null; if (gai === 'TRAP') add('REDUCE', 'gai', `GAI verdict TRAP for the ${dir > 0 ? 'up' : 'down'}-side`, 'The push failed — trim to the initial size.');
+  // 6. volatility regime
+  if (S.hmm?.pHigh > 0.85 && of && Math.abs(of.flow5) > 0.4) add('REDUCE', 'vol', 'High-volatility regime with one-sided flow', 'Widen the step and halve size.');
+  if (Q.usSession() !== 'RTH') add('WATCH', 'session', `US market ${Q.usSession()}`, 'Perp trades against a stale stock price — gap risk at the open.');
+  const rank = { EXIT: 3, REDUCE: 2, WATCH: 1, INFO: 0 }; out.sort((a, b) => rank[b.sev] - rank[a.sev]);
+  const top = out[0]; const verdict = !top || top.sev === 'INFO' ? 'HOLD — grid conditions OK' : top.sev === 'EXIT' ? 'EXIT' : top.sev === 'REDUCE' ? 'STOP ACCUMULATING / REDUCE' : 'WATCH';
+  const prev = S.monState?.verdict; S.monState = { t: Date.now(), verdict, items: out, px };
+  // auto-protect (your setting): EXIT/REDUCE blocks risk-increasing paper quotes; never sells for you
+  if (M.status === 'paper' && S.paper && store.get('monAutoStop', true)) { const blk = top && (top.sev === 'EXIT' || top.sev === 'REDUCE'); if (blk) { S.paper.strat.riskOff = true; S.paper.strat.riskOffReason = 'Monitor: ' + top.msg; } }
+  for (const it of out.filter(x => x.sev === 'EXIT' || x.sev === 'REDUCE')) { if (!S.monAlerts.find(a => a.code === it.code && Date.now() - a.t < 10 * 6e4)) { S.monAlerts.unshift({ ...it, t: Date.now(), px });
+      log(`MONITOR ${it.sev}: ${it.msg} → ${it.action}`, 'warn'); try { if ('Notification' in window && Notification.permission === 'granted') new Notification(`${S.sym} ${it.sev}`, { body: it.msg + ' — ' + it.action }); } catch { } beep(it.sev === 'EXIT' ? 3 : 1); } }
+  S.monAlerts = S.monAlerts.slice(0, 50);
+}
+function beep(n) { try { const ctx = new (window.AudioContext || window.webkitAudioContext)(); for (let i = 0; i < n; i++) { const o = ctx.createOscillator(), g = ctx.createGain(); o.frequency.value = 880; o.connect(g); g.connect(ctx.destination); g.gain.value = 0.08; o.start(ctx.currentTime + i * 0.25); o.stop(ctx.currentTime + i * 0.25 + 0.15); } } catch { } }
+function R_mon() {
+  const M = S.mon, A = S.planApproved, st = S.monState; const approved = A && A.sym === S.sym;
+  const status = `<div class="kpis">${kpi('Grid', `<span class="${M.status === 'off' || M.sym !== S.sym ? 'mu' : 'up'}">${M.sym === S.sym ? MON_LABEL[M.status] : 'NOT RUNNING'}</span>`)}${kpi('Plan approved?', approved ? `<span class="up">YES</span> ${ago(A.t)}` : '<span class="dn">NO</span>')}${kpi('Direction', approved ? (A.bias === 'LONG' ? '<span class="up">NET LONG</span>' : A.bias === 'SHORT' ? '<span class="dn">NET SHORT</span>' : 'NEUTRAL') : '—')}${kpi('Grid range', approved ? `${fp(A.lower)} – ${fp(A.upper)}` : '—')}${kpi('Live price', fp(mid()))}${kpi('Last check', st ? ago(st.t) : '—')}</div>`;
+  const ctl = `<div class="row" style="margin:8px 0"><button class="${M.status === 'paper' && M.sym === S.sym ? 'ok' : ''}" onclick="setMon('paper')">I'm running it here (paper)</button><button class="${M.status === 'external' && M.sym === S.sym ? 'ok' : ''}" onclick="setMon('external')">I'm running it on my own bot/broker — monitor it</button><button class="dng" onclick="setMon('off')">Not running / stop monitoring</button>
+    <label style="width:auto"><input type="checkbox" ${store.get('monAutoStop', true) ? 'checked' : ''} onchange="store.set('monAutoStop', this.checked)"> auto-stop new accumulation on REDUCE/EXIT (paper)</label></div>
+    <div class="note">Checks every 5 s: live Hyperliquid order book & trades (imbalance, aggressor flow, liquidity withdrawal, pulled walls, adverse-selection markouts), your inventory, the approved range, gamma flip and walls; every ~1 min from the engine: GEX score, MAP, GAI, option skew and put/call. It only runs while this dashboard is open (keep the tab open on your iPad). It never sells or buys for you — exits are your decision${M.status === 'paper' ? '; "Flatten" is on the P&L tab' : ''}.</div>`;
+  if (!approved) return panel('Grid Monitor — ' + S.sym, status + ctl + '<div class="note w">No approved grid for this ticker. Go to AI Grid Plan → Approve, then choose how it is running.</div>');
+  if (M.status === 'off' || M.sym !== S.sym) return panel('Grid Monitor — ' + S.sym, status + ctl + '<div class="note">Monitoring is off. Tap one of the buttons above when your grid is running.</div>');
+  const v = st?.verdict || 'starting…', vc = /EXIT/.test(v) ? 'no' : /STOP|REDUCE/.test(v) ? '' : '';
+  const box = `<div class="rec ${/EXIT/.test(v) ? 'no' : ''}" style="${/HOLD/.test(v) ? 'border-color:#1a5c3e;background:#06150e' : ''}"><div class="big ${/EXIT/.test(v) ? 'dn' : /STOP|REDUCE/.test(v) ? 'wa' : /WATCH/.test(v) ? 'bl' : 'up'}">${v}</div>${st && st.items[0] && st.items[0].sev !== 'INFO' ? `<div style="margin-top:4px">${esc(st.items[0].msg)}</div><div class="ac" style="margin-top:2px"><b>What to do:</b> ${esc(st.items[0].action)}</div>` : ''}</div>`;
+  const now = tbl(['Severity', 'Signal', 'Action / where'], (st?.items || []).map(i => `<tr><td class="${i.sev === 'EXIT' ? 'dn' : i.sev === 'REDUCE' ? 'wa' : i.sev === 'WATCH' ? 'bl' : 'mu'}"><b>${i.sev}</b></td><td style="text-align:left;white-space:normal">${esc(i.msg)}</td><td style="text-align:left;white-space:normal">${esc(i.action)}</td></tr>`));
+  const hist = tbl(['Time', 'Severity', 'Price', 'Signal', 'Action'], S.monAlerts.map(a => `<tr><td>${ts(a.t)}</td><td class="${a.sev === 'EXIT' ? 'dn' : 'wa'}">${a.sev}</td><td>${fp(a.px)}</td><td style="text-align:left;white-space:normal">${esc(a.msg)}</td><td style="text-align:left;white-space:normal">${esc(a.action)}</td></tr>`));
+  const of = S.of; const live = of ? `<div class="kpis">${kpi('Order-flow score', fmt(of.score, 0))}${kpi('5-min aggressor flow', pct(of.flow5, 0))}${kpi('Depth vs avg', pct(of.withdraw, 0))}${kpi('Adverse selection', of.advSel != null ? fmt(of.advSel, 2) + 'bp' : 'warming up')}${kpi('GEX now', S.feed?.gex ? sgn(S.feed.gex.norm, 3) : '—')}${kpi('MAP', S.feed?.map?.terrain || '—')}${kpi('Inventory', M.status === 'paper' && S.paper ? fmt(S.paper.ledger.position, 0) + ' sh' : 'external')}</div>` : '';
+  return panel('Grid Monitor — ' + S.sym, status + ctl + box + live) + `<div class="cols">${panel('Current signals (5-second check)', now || '<div class="note">All clear.</div>')}${panel('Alert history', hist)}</div>`;
+}
+function R_gexRegime() { const R = marketRegime(); return `<div class="rec" style="margin:6px 0;${R.cls === 'up' ? 'border-color:#1a5c3e;background:#06150e' : R.cls === 'dn' ? 'border-color:#6b1d24;background:#1a070a' : ''}"><b class="${R.cls}">MARKET REGIME: ${R.label}</b><div class="mu">SPY GEX ${R.spy != null ? R.spy.toFixed(3) : '—'} · QQQ GEX ${R.qqq != null ? R.qqq.toFixed(3) : '—'} · IWM GEX ${R.iwm != null ? R.iwm.toFixed(3) : '—'} · +GEX breadth ${R.breadth != null ? pct(R.breadth, 0) + ' of ' + R.n + ' stocks' : '—'} (same reading as your Zone Monitor)</div></div>`; }

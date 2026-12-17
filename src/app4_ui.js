@@ -1,5 +1,5 @@
 /* ===== APP PART 4: rendering, charts, init ===== */
-const TABS = [['gex', 'GEX Board'], ['plan', 'AI Grid Plan'], ['cmd', 'Command'], ['mkt', 'Market & Order Flow'], ['fc', 'AI Price Range'], ['grid', 'Grid & Simulator'], ['rec', 'AI Recommendation'], ['opt', 'Options Flow'], ['hedge', 'Hedge Optimiser'],
+const TABS = [['gex', 'GEX Board'], ['plan', 'AI Grid Plan'], ['mon', 'Grid Monitor'], ['cmd', 'Command'], ['mkt', 'Market & Order Flow'], ['fc', 'AI Price Range'], ['grid', 'Grid & Simulator'], ['rec', 'AI Recommendation'], ['opt', 'Options Flow'], ['hedge', 'Hedge Optimiser'],
   ['pnl', 'P&L & Round Trips'], ['risk', 'Risk'], ['intel', 'GAI · MAP · Intelligence'], ['bt', 'Backtest'], ['ml', 'Model Performance'], ['logs', 'Journal & Logs']];
 let ACTIVE = 'gex';
 const panel = (title, body, right = '') => `<section class="panel"><h3>${title}<span>${right}</span></h3><div class="pb">${body}</div></section>`;
@@ -279,7 +279,7 @@ function R_logs() {
 function renderLogs() { const el = $('log'); if (el) el.innerHTML = S.logs.slice(0, 300).map(l => `<span class="${l.lvl === 'err' ? 'dn' : l.lvl === 'warn' ? 'wa' : l.lvl === 'fill' ? 'bl' : 'mu'}">${new Date(l.t).toLocaleTimeString('en-GB')}  ${esc(l.msg)}</span>`).join('\n'); }
 
 /* ---------- render loop ---------- */
-const RENDER = { gex: R_gex, plan: R_plan, cmd: R_cmd, mkt: R_mkt, fc: R_fc, grid: R_grid, rec: R_rec, opt: R_opt, hedge: R_hedge, pnl: R_pnl, risk: R_risk, intel: R_intel, bt: R_bt, ml: R_ml, logs: R_logs };
+const RENDER = { gex: R_gex, plan: R_plan, mon: R_mon, cmd: R_cmd, mkt: R_mkt, fc: R_fc, grid: R_grid, rec: R_rec, opt: R_opt, hedge: R_hedge, pnl: R_pnl, risk: R_risk, intel: R_intel, bt: R_bt, ml: R_ml, logs: R_logs };
 const STATIC_TABS = new Set(['hedge', 'intel', 'bt', 'rec', 'grid', 'plan', 'gex']); // re-render less often (have inputs)
 let lastStatic = 0;
 function renderActive(force = true) {
@@ -304,7 +304,7 @@ function renderHeader() {
   const k = S.mkt, m = mid(); $('hMark').textContent = fp(k.mark ?? m); $('hBA').textContent = k.bid ? `${fp(k.bid)} / ${fp(k.ask)}` : '—'; $('hSpr').textContent = k.bid ? fmt((k.ask - k.bid) / m * 1e4, 2) + 'bp' : '—';
   $('hAnchor').textContent = fp(S.cfg?.anchor); $('hReg').innerHTML = S.hmm ? `<span class="${S.hmm.regime === 'HIGH-VOL' ? 'dn' : 'up'}">${S.hmm.regime}</span>` : '—';
   $('hFeed').innerHTML = `<span class="pill ${feedClass()}">${feedText()}</span>`;
-  $('hSess').innerHTML = `<span class="pill ${Q.usSession() === 'RTH' ? 'live' : 'warn'}">${Q.usSession()}</span>`; $('hMode').innerHTML = S.kill.estop ? '<span class="pill stale">E-STOP</span>' : S.cfg?.mode === 'paper' ? `<span class="pill ${S.kill.reasons.length ? 'warn' : 'live'}">PAPER${S.kill.reasons.length ? ' · LIMITED' : ''}</span>` : '<span class="pill warn">ANALYTICS</span>';
+  $('hMon') && ($('hMon').innerHTML = S.mon.status !== 'off' && S.mon.sym === S.sym ? `<span class="pill ${/EXIT/.test(S.monState?.verdict || '') ? 'stale' : /STOP|REDUCE/.test(S.monState?.verdict || '') ? 'warn' : 'live'}">${S.monState ? S.monState.verdict.split(' —')[0] : 'MONITORING'}</span>` : '<span class="pill off">NOT RUNNING</span>'); $('hSess').innerHTML = `<span class="pill ${Q.usSession() === 'RTH' ? 'live' : 'warn'}">${Q.usSession()}</span>`; $('hMode').innerHTML = S.kill.estop ? '<span class="pill stale">E-STOP</span>' : S.cfg?.mode === 'paper' ? `<span class="pill ${S.kill.reasons.length ? 'warn' : 'live'}">PAPER${S.kill.reasons.length ? ' · LIMITED' : ''}</span>` : '<span class="pill warn">ANALYTICS</span>';
   document.documentElement.style.setProperty('--hh', $('hdr').offsetHeight + 'px');
 }
 
@@ -358,6 +358,7 @@ function init() {
   setInterval(() => { if (S.sim) computeHits(); }, 15000);
   setInterval(() => runRecommendation(), 60000);
   setInterval(async () => { await loadFeed(); await buildPlan(); }, 60000);
+  setInterval(() => { monitorTick(); if (ACTIVE === 'mon') renderActive(false); }, 5000);
   setInterval(() => loadBoard().then(() => { if (ACTIVE === 'gex') renderActive(false); }), 30000); loadBoard(true).then(() => renderActive());
   setInterval(() => runML().then(buildPlan), 15 * 60000);
   setInterval(() => refreshOptions(false), 30000);
