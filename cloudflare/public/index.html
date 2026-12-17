@@ -210,6 +210,21 @@ Q.ewmaModel = (lambda = 0.97, VL0) => ({ type: `EWMA(λ=${lambda})`, lambda,
     for (let i = 0; i < r.length; i++) v[i + 1] = lambda * v[i] + (1 - lambda) * r[i] * r[i]; return v; },
   horizonVar(vNext, k) { return vNext * k; }
 });
+Q.harModel = (rTrain, k) => {
+  const L = [1, k, 5 * k], lagRV = (r, t, w) => { let s2 = 0; for (let i = Math.max(0, t - w); i < t; i++) s2 += r[i] * r[i]; return s2 / Math.max(1, Math.min(w, t)); };
+  const X = [], y = []; for (let t = 5 * k; t + k <= rTrain.length; t += Math.max(1, Math.floor(k / 2))) { let f = 0; for (let i = t; i < t + k; i++) f += rTrain[i] * rTrain[i];
+    X.push([1, ...L.map(w => Math.log(lagRV(rTrain, t, w) + 1e-14))]); y.push(Math.log(f / k + 1e-14)); }
+  // OLS via normal equations (4×4)
+  const n = 4, A = Array.from({ length: n }, () => new Array(n).fill(0)), bv = new Array(n).fill(0);
+  X.forEach((x, i) => { for (let a = 0; a < n; a++) { bv[a] += x[a] * y[i]; for (let c = 0; c < n; c++) A[a][c] += x[a] * x[c]; } });
+  for (let a = 0; a < n; a++) A[a][a] += 1e-6;
+  for (let c = 0; c < n; c++) { let piv = c; for (let r2 = c + 1; r2 < n; r2++) if (Math.abs(A[r2][c]) > Math.abs(A[piv][c])) piv = r2; [A[c], A[piv]] = [A[piv], A[c]]; [bv[c], bv[piv]] = [bv[piv], bv[c]];
+    for (let r2 = 0; r2 < n; r2++) if (r2 !== c) { const f = A[r2][c] / A[c][c]; for (let c2 = c; c2 < n; c2++) A[r2][c2] -= f * A[c][c2]; bv[r2] -= f * bv[c]; } }
+  const beta = bv.map((v, i) => v / A[i][i]); const res = X.map((x, i) => y[i] - x.reduce((a, v, j) => a + v * beta[j], 0)); const bias = Math.exp(Q.variance(res) / 2); // log-normal bias correction
+  return { type: 'HAR-RV', beta,
+    filter(r) { const v = new Float64Array(r.length + 1); for (let t = 0; t <= r.length; t++) { if (t < 2) { v[t] = Q.variance(rTrain); continue; } const x = [1, ...L.map(w => Math.log(lagRV(r, t, w) + 1e-14))]; v[t] = Math.exp(x.reduce((a, val, j) => a + val * beta[j], 0)) * bias; } return v; },
+    horizonVar(vNext, kk) { return vNext * kk; } };
+};
 Q.rollingModel = (win = 240) => ({ type: `Rolling σ (${win})  [baseline]`, win,
   filter(r) { const v = new Float64Array(r.length + 1); let s = 0, q = [];
     v[0] = Q.variance(r.slice(0, Math.min(win, r.length)));
@@ -258,7 +273,7 @@ Q.forecastHorizon = (closes, k, opts = {}) => {
   const nTr = Math.floor(n * (opts.train ?? 0.5)), nCal = Math.floor(n * (opts.calib ?? 0.25));
   if (n - nTr - nCal < k * 6 || nTr < 200) return { error: `insufficient history (${n} returns for k=${k})` };
   const garch = Q.fitGarch(r.slice(0, nTr));
-  const models = [garch, Q.ewmaModel(0.97, Q.variance(r.slice(0, nTr))), Q.rollingModel(Math.min(240, Math.floor(nTr / 2)))];
+  const models = [garch, Q.ewmaModel(0.97, Q.variance(r.slice(0, nTr))), Q.rollingModel(Math.min(240, Math.floor(nTr / 2))), Q.harModel(r.slice(0, nTr), k)];
   const stride = Math.max(1, Math.floor(k / 3));
   const pq = []; Q.LEVELS.forEach(L => pq.push((1 - L) / 2, 1 - (1 - L) / 2)); pq.push(0.5);
   const res = models.map(m => {
@@ -277,7 +292,7 @@ Q.forecastHorizon = (closes, k, opts = {}) => {
     return { model: m, name: m.type, qz, zsorted: zs, coverage: cov, pinball: pl, nCalib: zc.length, nTest: zt.length, sigmaH: sigH, zStd: Q.std(zc) };
   });
   const champ = res.reduce((a, b) => (b.pinball < a.pinball ? b : a));
-  const base = res[2];
+  const base = res.find(x => x.name.includes('baseline'));
   // directional probabilities: band = ±0.5 σ_h around anchor
   const zs = []; { const v = champ.model.filter(r); for (let t = nTr; t + k <= nTr + nCal; t += stride) zs.push(Math.log(closes[t + k] / closes[t]) / Math.sqrt(champ.model.horizonVar(v[t], k))); }
   const band = 0.5;
@@ -991,7 +1006,9 @@ async function fetchChainAV(sym) {
     iv: o.implied_volatility != null ? +o.implied_volatility : null, oi: +o.open_interest || 0, vol: +o.volume || 0, updated: o.date ? Date.parse(o.date) : 0 })).filter(o => o.expiry <= lim), src: 'Alpha Vantage realtime' };
 }
 async function refreshOptions(force = false) {
-  if (!OPTCFG.key) { S.opt = { ...S.opt, status: 'not connected', chain: [], note: 'Add your MarketData.app token or Alpha Vantage premium key in the Options Flow tab. No option prices are invented.' }; return; }
+  if (!OPTCFG.key) { const fc = typeof chainFromFeed === 'function' ? chainFromFeed() : [];
+    if (fc.length) { S.opt = { ...S.opt, status: 'live', currency: 'USD', chain: fc, summaryT: Date.parse(S.feed.at), src: 'engine feed — ' + (S.feed.source || 'Nasdaq option book'), note: Q.usSession() !== 'RTH' ? 'US options market closed: quotes are from the last session.' : 'Nasdaq chain ≈15 min delayed (same source as your QuantSignal dashboard).' }; computeOptionsIntel(); return; }
+    S.opt = { ...S.opt, status: 'not connected', chain: [], note: 'Waiting for the engine feed (Nasdaq option chain). Optional: a MarketData.app token or Alpha Vantage premium key in the Options Flow tab for real-time chains.' }; return; }
   if (!force && S.opt.summaryT && Date.now() - S.opt.summaryT < OPTCFG.refresh * 1000) return;
   try {
     S.opt.status = 'loading'; const res = OPTCFG.provider === 'md' ? await fetchChainMD(S.sym) : await fetchChainAV(S.sym);
@@ -1175,7 +1192,12 @@ function intelTable() {
     rows.push({ name: 'ML / statistical ensemble (1h)', sig: tilt, txt: `P(up) ${pct(f60.pUp, 0)} · P(down) ${pct(f60.pDown, 0)} · range champion ${f60.champion.name}`, rel: `Interval coverage valid (90% → ${pct(f60.champion.coverage[0.9], 0)} test); direction Brier skill ${fmt(skill * 100, 1)}%`, w: skill > 0.02 ? skill : 0 }); }
   if (of) rows.push({ name: 'Order flow', sig: of.score / 100, txt: `Score ${fmt(of.score, 0)}`, rel: of.ic.n < 30 ? `Collecting live IC samples (${of.ic.n}/30)` : `IC ${fmt(of.ic.ic, 3)}, t ${fmt(of.ic.t, 1)} (n=${of.ic.n})`, w: of.ic.valid && of.ic.ic > 0 ? of.ic.ic : 0 });
   const oi = S.opt.intel; rows.push({ name: 'Options positioning', sig: oi?.front?.rr25 != null ? Q.clamp(oi.front.rr25 * 10, -1, 1) : null, txt: oi ? `25Δ RR ${pct(oi.front?.rr25)} · P/C vol ${fmt(oi.pcVol, 2)}` : (S.opt.note || 'not loaded'), rel: 'Not backtested — historical option chains not connected', w: 0 });
-  for (const k of ['GAI', 'MAP']) { const e = EXT[k]; const ic = icStats(e.log, 15 * 6e4); rows.push({ name: k, sig: e.value != null ? null : null, txt: e.value != null ? `${fmt(e.value, 4)} (${e.src}, ${ago(e.t)})` : 'NOT CONNECTED — configure adapter below', rel: e.value == null ? 'definition unknown to terminal' : ic.n < 30 ? `logging (${ic.n}/30 samples)` : `IC ${fmt(ic.ic, 3)}, t ${fmt(ic.t, 1)}`, w: ic.valid && ic.ic > 0 ? ic.ic : 0 }); }
+  const F = S.feed && !S.feed.error ? S.feed : null;
+  if (F) { rows.push({ name: 'GEX score (engine)', sig: F.gex?.norm ?? null, txt: `${F.gex ? F.gex.norm.toFixed(3) : '—'} · ${F.source || ''}`, rel: 'Rule input (±0.1 sets bias); predictive value is being logged for validation', w: 0, risk: true });
+    rows.push({ name: 'MAP (engine)', sig: F.map?.score ?? null, txt: `${F.map?.terrain} · ${F.map?.loc} · flip ${F.map?.flip != null ? F.map.flip.toFixed(2) : '—'} · walls C ${F.map?.callWall} / P ${F.map?.putWall}`, rel: 'Sets step width (pinned → tighter, amplified → wider) and grid bounds', w: 0, risk: true });
+    rows.push({ name: 'GAI (engine)', sig: null, txt: `up ${F.gai?.up?.verdict || '—'} · down ${F.gai?.down?.verdict || '—'}`, rel: 'Adjusts conviction / initial size (SETUP +, TRAP −)', w: 0, risk: true });
+    if (F.flow) rows.push({ name: 'RVOL & tape (engine)', sig: F.flow.sigRatio, txt: `RVOL ${F.flow.rvol5 ?? '—'}× · tape ${F.flow.sigRatio != null ? (F.flow.sigRatio * 100).toFixed(0) + '%' : '—'} · ${F.flow.read}`, rel: 'RVOL widens the step; tape agreement adjusts conviction', w: 0, risk: true }); }
+  for (const k of (F ? [] : ['GAI', 'MAP'])) { const e = EXT[k]; const ic = icStats(e.log, 15 * 6e4); rows.push({ name: k, sig: e.value != null ? null : null, txt: e.value != null ? `${fmt(e.value, 4)} (${e.src}, ${ago(e.t)})` : 'NOT CONNECTED — configure adapter below', rel: e.value == null ? 'definition unknown to terminal' : ic.n < 30 ? `logging (${ic.n}/30 samples)` : `IC ${fmt(ic.ic, 3)}, t ${fmt(ic.t, 1)}`, w: ic.valid && ic.ic > 0 ? ic.ic : 0 }); }
   if (S.hmm) rows.push({ name: 'Volatility regime (HMM)', sig: null, txt: `${S.hmm.regime} · P(high-vol) ${pct(S.hmm.pHigh, 0)}`, rel: `σ low ${fmt(S.hmm.sigmaLow * 1e4, 1)}bp / high ${fmt(S.hmm.sigmaHigh * 1e4, 1)}bp per 1m`, w: 0, risk: true });
   const W = Q.sum(rows.map(r => r.w)); rows.forEach(r => r.wn = W ? r.w / W : 0);
   const comb = W ? Q.sum(rows.filter(r => r.sig != null).map(r => r.sig * r.wn)) : null;
@@ -1383,7 +1405,7 @@ S.feed = null; S.ml = {}; S.mlT = 0; S.plan = null; S.planApproved = store.get('
 async function loadFeed() {
   if (!FEEDCFG.base) { S.feed = null; return; }
   try { const b = FEEDCFG.base.replace(/\/$/, ''); const r = await fetch(`${b}/${S.sym}.json?t=${Math.floor(Date.now() / 30000)}`); if (!r.ok) throw new Error('HTTP ' + r.status);
-    const f = await r.json(); S.feed = { ...f, fetchedAt: Date.now() };
+    const f = await r.json(); if (f.error) throw new Error(f.error); S.feed = { ...f, fetchedAt: Date.now() }; if (!OPTCFG.key) refreshOptions(true);
     if (!S.feedBars || S.feedBars.sym !== S.sym || Date.now() - S.feedBars.at > 10 * 6e4) { try { const rb = await fetch(`${b}/${S.sym}.bars5.json?t=${Math.floor(Date.now() / 6e5)}`); if (rb.ok) { const j = await rb.json(); S.feedBars = { sym: S.sym, at: Date.now(), bars: j.bars.map(x => ({ t: x[0], o: x[1], h: x[2], l: x[3], c: x[4], v: x[5] })) }; } } catch { } }
   } catch (e) { S.feed = { error: e.message }; }
 }
@@ -1411,21 +1433,22 @@ function planHorizon() { // prefer ML champion 2h; fall back to GARCH 4h
   return null;
 }
 async function buildPlan() {
-  const ns = needSizes(); if (ns) { S.plan = { error: ns }; return; }
+  const ns = needSizes();
   const px = mid(); const hz = planHorizon(); if (!px || !hz) { S.plan = { error: 'waiting for live price and forecasts' }; return; }
   const f = S.feed && !S.feed.error ? S.feed : null; const gex = f?.gex?.norm ?? gexFromChain();
   const ml = hz.ml || S.ml?.models?.[12]; const mlDir = ml && !ml.error ? { valid: ml.dir.valid, pUp: ml.live?.pUp } : null;
   const thr = +($('pl_thr')?.value || store.get('gexThr', 0.1));
   const plan = Q.planGrid({ spot: px, gex, gexThr: thr, sigmaH: hz.sigmaH, horizonLabel: hz.label, range: { lo: hz.lo, hi: hz.hi }, map: f?.map, flow: f?.flow, gai: f?.gai, ofScore: S.of?.score, ml: mlDir,
-    maxLong: S.cfg.maxL || 0, maxShort: S.cfg.short === '0' ? 0 : (S.cfg.maxS || 0), makerFee: S.cfg.maker / 100, slipBp: S.cfg.slip, advBp: Math.max(S.cfg.adv, S.of?.advSel || 0), tick: S.spec.tick, lot: S.spec.lot });
-  plan.gex = gex; plan.gexSrc = f?.gex ? 'engine (Nasdaq book, portal formula)' : gex != null ? 'browser options chain' : 'unavailable'; plan.hz = hz; plan.t = Date.now();
+    maxLong: ns ? 0 : (S.cfg.maxL || 0), maxShort: ns ? 0 : (S.cfg.short === '0' ? 0 : (S.cfg.maxS || 0)), makerFee: S.cfg.maker / 100, slipBp: S.cfg.slip, advBp: Math.max(S.cfg.adv, S.of?.advSel || 0), tick: S.spec.tick, lot: S.spec.lot });
+  plan.noSizes = ns; plan.gex = gex; plan.gexSrc = f?.gex ? 'engine (Nasdaq book, portal formula)' : gex != null ? 'browser options chain' : 'unavailable'; plan.hz = hz; plan.t = Date.now();
   // option hedge for the worst-case inventory of this plan
   const chain = S.opt.chain.length ? S.opt.chain : chainFromFeed();
-  if (chain.length) { const inv = plan.dir > 0 ? S.cfg.maxL : plan.dir < 0 ? -S.cfg.maxS : (S.cfg.maxL || 0);
+  if (chain.length && !ns) { const inv = plan.dir > 0 ? S.cfg.maxL : plan.dir < 0 ? -S.cfg.maxS : (S.cfg.maxL || 0);
     try { const F = chain[0].F; const sp = scenarioPrices(F, Math.max(1, S.cfg.hold / 24)); plan.hedge = Q.optimiseHedge(chain, { inv, F, scen: sp.scen, horizonDays: Math.max(1, S.cfg.hold / 24), now: Date.now(), sigmaH: sp.sigmaH, lambda: +($('lam')?.value || 0.5), coverages: [0.5, 1], pricer: pricer(), feeFn: l => OPTCFG.commission * l.qty / 100 }); plan.hedgeInv = inv; } catch (e) { plan.hedgeErr = e.message; } }
   const useHedge = plan.hedgeRequired || $('pl_hedge')?.value === '1'; const hb = plan.hedge?.best;
   const legs = useHedge && hb ? hb.legs.map(l => ({ ...l, fee: OPTCFG.commission * l.qty / 100 })) : [];
   plan.legs = legs; plan.useHedge = useHedge;
+  if (ns) { plan.scen = []; plan.legs = []; S.plan = plan; return; }
   plan.scen = Q.planScenarios(plan, { costs: costs(), legs, pricer: pricer(), horizonDays: Math.max(1, S.cfg.hold / 24) });
   if (S.sim) { const sim = subSim(120, hz.label === '2h' ? 120 : 240, px); const mc = Q.mcGridEval(plan.cfg, sim, { ...costs(), fundingPerStep: fundingPerHour() / 60, liquidate: false }); mc.outs = null; plan.mc = mc; }
   S.plan = plan;
@@ -1486,6 +1509,7 @@ function R_plan() {
   const ml = hz.ml || S.ml?.models?.[12]; if (ml && !ml.error) ev.push(['ML direction', ml.dir.valid ? pct(ml.live?.pUp, 0) + ' up' : 'not used', `AUC ${fmt(ml.dir.auc, 3)} · Brier skill ${fmt(ml.dir.skill * 100, 1)}%`]);
   const evid = tbl(['Input', 'Reading', 'Detail'], ev.map(r => `<tr><td>${r[0]}</td><td>${r[1]}</td><td style="text-align:left;white-space:normal">${r[2]}</td></tr>`));
   const negEV = p.mc && p.mc.mean < 0 ? `<div class="rec no" style="margin-top:6px"><b class="dn">Expected futures P&L is negative (${usd(p.mc.mean)} over ${hz.label}, P(loss) ${pct(p.mc.pLoss, 0)}).</b> After fees, slippage and adverse selection this grid is not expected to make money right now — consider waiting or a wider range.</div>` : '';
+  if (p.noSizes) return panel('AI grid plan — ' + S.sym, ctl + head + `<div class="note w" style="font-size:13px">${esc(p.noSizes)}<br>Bias, range, step and levels below are live; shares per level, the initial buy/sell, P&L and the hedge appear once you enter max long / max short inventory and tap <b>Apply config to grid</b>.</div>`, feedPill) + `<div class="cols">${panel('Grid parameters (dynamic)', params + why)}${panel('Evidence used', evid)}</div>`;
   const changed = S.planApproved && S.planApproved.sym === S.sym && (S.planApproved.bias !== p.bias || Math.abs(S.planApproved.upper / p.upper - 1) > 0.005) ? `<div class="note w">Market conditions changed since your last approval (${ago(S.planApproved.t)}): bias ${S.planApproved.bias} → ${p.bias}, range ${fp(S.planApproved.lower)}–${fp(S.planApproved.upper)} → ${fp(p.lower)}–${fp(p.upper)}. Approve to update.</div>` : '';
   return `${panel('AI grid plan — ' + S.sym, ctl + head + negEV + changed + `<div class="row" style="margin-top:8px"><button class="pri" onclick="approvePlan();renderActive()">Approve plan${S.cfg.mode === 'paper' ? ' & place initial order (paper)' : ''}</button>${H?.best?.legs.length ? `<button class="ok" onclick="paperExecuteHedge(S.plan.hedge.best)">Approve hedge (paper)…</button>` : ''}<span class="mu">planned ${ago(p.t)}</span></div>`, feedPill)}
    <div class="cols">${panel('Grid parameters (dynamic)', params + why)}${panel('Evidence used', evid)}</div>
@@ -1736,13 +1760,13 @@ function R_pnl() {
 }
 function R_risk() {
   const p = portfolio(), c = S.cfg; const sc = Q.riskScenarios(p.pf); const of = S.of; const fwd = S.fc[60];
-  const lim = [['Max long inventory', fmt(S.paper?.ledger.maxLong || 0, 4), c.maxL], ['Max short inventory', fmt(-(S.paper?.ledger.maxShort || 0), 4), c.maxS], ['Net delta', fmt(p.netDelta, 4), c.ud], ['Gross notional', usd(p.notional, 0), usd(c.cap * c.lev, 0)], ['Margin utilisation', pct(p.util), c.mu + '%'],
+  const lim = [['Max long inventory', fmt(S.paper?.ledger.maxLong || 0, 4), c.maxL > 0 ? c.maxL : 'not set'], ['Max short inventory', fmt(-(S.paper?.ledger.maxShort || 0), 4), c.maxS > 0 ? c.maxS : 'not set'], ['Net delta', fmt(p.netDelta, 4), c.ud > 0 ? c.ud : (c.maxL > 0 ? c.maxL + ' (= max long)' : '—')], ['Gross notional', usd(p.notional, 0), usd(c.cap * c.lev, 0)], ['Margin utilisation', pct(p.util), c.mu + '%'],
     ['Liquidation (approx., isolated)', p.liq ? fp(p.liq) + ` (${pct(Math.abs(p.liq / p.m - 1))} away)` : '—', ''], ['Drawdown from peak', usd(p.eq - (S.peakEq || 0)), usd(-c.dd)], ['Day P&L', usd(p.eq - (S.dayStartEq ?? p.eq)), usd(-c.dloss)],
     ['Funding exposure / day', usd(-p.pos * (p.m || 0) * fundingPerHour() * 24), ''], ['Option Γ / vega / θ', `${fmt(p.op.gamma, 6)} / ${usd(p.op.vega)} / ${usd(p.op.theta)}`, ''],
     ['Nearest option expiry', S.optPos.length ? new Date(Math.min(...S.optPos.map(o => o.expiry))).toISOString().slice(0, 16) : '—', ''], ['Liquidity risk (depth ±0.5%)', of ? usd(of.d50.bid + of.d50.ask, 0) + (of.withdraw < -0.3 ? ' <span class="dn">WITHDRAWING</span>' : '') : '—', ''],
     ['Concentration', `100% ${S.sym}`, ''], ['Correlation / beta risk', `single-name book — market (SPY/QQQ) beta not hedged`, ''], ['US session / gap risk', Q.usSession(), 'RTH'], ['Model uncertainty (1h 90% PI test coverage)', fwd && !fwd.error ? pct(fwd.champion.coverage[0.9], 0) : '—', '90%']];
-  return `<div class="cols">${panel('Risk limits & exposures', tbl(['Metric', 'Current', 'Limit'], lim.map(r => `<tr><td>${r[0]}</td><td>${r[1]}</td><td>${r[2]}</td></tr>`)) + (S.kill.reasons.length ? `<div class="note e"><b>Risk-increasing quotes STOPPED:</b><br>${S.kill.reasons.map(esc).join('<br>')}</div>` : '<div class="note">All risk controls clear.</div>') + '<div class="note">Breaches stop new risk-increasing quotes only. Nothing is liquidated or hedged automatically — those require your explicit action.</div>')}
-   ${panel('Scenario-based portfolio valuation (full revaluation of options)', tbl(['Scenario', 'Price', 'Portfolio P&L'], sc.map(s => `<tr><td>${s.name}</td><td>${fp(s.S)}</td><td>${sgnUsd(s.pnl)}</td></tr>`)) + '<div class="note">Futures linear, options repriced with Black-76 at shocked spot and IV — not delta-approximated.</div>')}</div>`;
+  return `<div class="cols">${panel('Risk limits & exposures', tbl(['Metric', 'Current', 'Limit'], lim.map(r => `<tr><td style="white-space:normal">${r[0]}</td><td style="white-space:normal">${r[1]}</td><td>${r[2]}</td></tr>`)) + (S.kill.reasons.length ? `<div class="note e"><b>Risk-increasing quotes STOPPED:</b><br>${S.kill.reasons.map(esc).join('<br>')}</div>` : '<div class="note">All risk controls clear.</div>') + '<div class="note">Breaches stop new risk-increasing quotes only. Nothing is liquidated or hedged automatically — those require your explicit action.</div>')}
+   ${panel('Scenario-based portfolio valuation (full revaluation of options)', tbl(['Scenario', 'Price', 'Portfolio P&L'], sc.map(s => `<tr><td style="white-space:normal">${s.name}</td><td>${fp(s.S)}</td><td>${sgnUsd(s.pnl)}</td></tr>`)) + '<div class="note">Futures linear, options repriced with Black-76 at shocked spot and IV — not delta-approximated.</div>')}</div>`;
 }
 function R_intel() {
   const it = intelTable();
@@ -1826,7 +1850,7 @@ async function switchSym(sym) {
   venue().start(venueSym());
   const saved = store.get(`cfg2_${S.exch}_${S.dex}_${sym}`, null);
   await sleep(1500); const m = mid() || +(u?.ctx.markPx || 0);
-  if (saved) writeCfg(saved); else { const c = readCfg(); c.anchor = Q.roundTo(m, S.spec.tick); writeCfg(c); }
+  if (saved) writeCfg(saved); else { const c = readCfg(); c.anchor = +Q.roundTo(m, S.spec.tick).toFixed(pxd()); writeCfg(c); }
   applyCfg(false);
   await loadCandles(); await runForecast(); refreshOptions(true); renderActive();
   if (S.cfg.mode === 'paper') startPaper(true);
@@ -1840,6 +1864,7 @@ function applyCfg(userApproved) {
   else if (S.paper && userApproved) { const st = S.paper.strat; const tps = st.counters; st.cfg = { ...st.cfg, ...gridCfg() }; st.ledger.makerFee = S.cfg.maker / 100; st.ledger.takerFee = S.cfg.taker / 100; st.build(); st.counters = tps; st.slots.forEach(s => { if (tps.some(t => t.slot === s.id)) s.armed = false; }); log('Grid modification approved by user and applied to paper grid'); }
   if (S.cfg.mode !== 'paper' && S.paper) { log('Paper quoting paused (analytics mode). Book retained.'); }
   computeHits(); S.mcCache = null; S.stressCache = null;
+  if (typeof buildPlan === 'function') buildPlan().then(() => renderActive()).catch(() => {});
 }
 function init() {
   $('nav').innerHTML = TABS.map(([k, n]) => `<button data-t="${k}" class="${k === ACTIVE ? 'on' : ''}">${n}</button>`).join('');
@@ -1848,7 +1873,7 @@ function init() {
   $('applyCfg').onclick = () => { if (S.cfg.mode === 'paper' && S.paper && !confirm('Apply the edited grid to the running paper grid? (Open inventory and take-profits are kept.)')) return; applyCfg(true); renderActive(); };
   $('saveCfg').onclick = () => { store.set(`cfg2_${S.exch}_${S.dex}_${S.sym}`, readCfg()); log('Config saved'); };
   $('c_mode').onchange = () => applyCfg(false);
-  $('anchorLive').onclick = () => { const m = mid(); if (m) { $('c_anchor').value = Q.roundTo(m, S.spec.tick); } };
+  $('anchorLive').onclick = () => { const m = mid(); if (m) { $('c_anchor').value = +Q.roundTo(m, S.spec.tick).toFixed(pxd()); } };
   $('estop').onclick = () => { S.kill.estop = !S.kill.estop; $('estop').textContent = S.kill.estop ? '▶ RESUME (E-STOP ACTIVE)' : '■ EMERGENCY STOP'; log(S.kill.estop ? 'EMERGENCY STOP — all paper quoting halted, no new orders, positions untouched' : 'Emergency stop released by user', 'warn'); };
   S.cfg = readCfg();
   setInterval(renderHeader, 300);

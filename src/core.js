@@ -91,6 +91,21 @@ Q.ewmaModel = (lambda = 0.97, VL0) => ({ type: `EWMA(λ=${lambda})`, lambda,
     for (let i = 0; i < r.length; i++) v[i + 1] = lambda * v[i] + (1 - lambda) * r[i] * r[i]; return v; },
   horizonVar(vNext, k) { return vNext * k; }
 });
+Q.harModel = (rTrain, k) => {
+  const L = [1, k, 5 * k], lagRV = (r, t, w) => { let s2 = 0; for (let i = Math.max(0, t - w); i < t; i++) s2 += r[i] * r[i]; return s2 / Math.max(1, Math.min(w, t)); };
+  const X = [], y = []; for (let t = 5 * k; t + k <= rTrain.length; t += Math.max(1, Math.floor(k / 2))) { let f = 0; for (let i = t; i < t + k; i++) f += rTrain[i] * rTrain[i];
+    X.push([1, ...L.map(w => Math.log(lagRV(rTrain, t, w) + 1e-14))]); y.push(Math.log(f / k + 1e-14)); }
+  // OLS via normal equations (4×4)
+  const n = 4, A = Array.from({ length: n }, () => new Array(n).fill(0)), bv = new Array(n).fill(0);
+  X.forEach((x, i) => { for (let a = 0; a < n; a++) { bv[a] += x[a] * y[i]; for (let c = 0; c < n; c++) A[a][c] += x[a] * x[c]; } });
+  for (let a = 0; a < n; a++) A[a][a] += 1e-6;
+  for (let c = 0; c < n; c++) { let piv = c; for (let r2 = c + 1; r2 < n; r2++) if (Math.abs(A[r2][c]) > Math.abs(A[piv][c])) piv = r2; [A[c], A[piv]] = [A[piv], A[c]]; [bv[c], bv[piv]] = [bv[piv], bv[c]];
+    for (let r2 = 0; r2 < n; r2++) if (r2 !== c) { const f = A[r2][c] / A[c][c]; for (let c2 = c; c2 < n; c2++) A[r2][c2] -= f * A[c][c2]; bv[r2] -= f * bv[c]; } }
+  const beta = bv.map((v, i) => v / A[i][i]); const res = X.map((x, i) => y[i] - x.reduce((a, v, j) => a + v * beta[j], 0)); const bias = Math.exp(Q.variance(res) / 2); // log-normal bias correction
+  return { type: 'HAR-RV', beta,
+    filter(r) { const v = new Float64Array(r.length + 1); for (let t = 0; t <= r.length; t++) { if (t < 2) { v[t] = Q.variance(rTrain); continue; } const x = [1, ...L.map(w => Math.log(lagRV(r, t, w) + 1e-14))]; v[t] = Math.exp(x.reduce((a, val, j) => a + val * beta[j], 0)) * bias; } return v; },
+    horizonVar(vNext, kk) { return vNext * kk; } };
+};
 Q.rollingModel = (win = 240) => ({ type: `Rolling σ (${win})  [baseline]`, win,
   filter(r) { const v = new Float64Array(r.length + 1); let s = 0, q = [];
     v[0] = Q.variance(r.slice(0, Math.min(win, r.length)));
@@ -139,7 +154,7 @@ Q.forecastHorizon = (closes, k, opts = {}) => {
   const nTr = Math.floor(n * (opts.train ?? 0.5)), nCal = Math.floor(n * (opts.calib ?? 0.25));
   if (n - nTr - nCal < k * 6 || nTr < 200) return { error: `insufficient history (${n} returns for k=${k})` };
   const garch = Q.fitGarch(r.slice(0, nTr));
-  const models = [garch, Q.ewmaModel(0.97, Q.variance(r.slice(0, nTr))), Q.rollingModel(Math.min(240, Math.floor(nTr / 2)))];
+  const models = [garch, Q.ewmaModel(0.97, Q.variance(r.slice(0, nTr))), Q.rollingModel(Math.min(240, Math.floor(nTr / 2))), Q.harModel(r.slice(0, nTr), k)];
   const stride = Math.max(1, Math.floor(k / 3));
   const pq = []; Q.LEVELS.forEach(L => pq.push((1 - L) / 2, 1 - (1 - L) / 2)); pq.push(0.5);
   const res = models.map(m => {
@@ -158,7 +173,7 @@ Q.forecastHorizon = (closes, k, opts = {}) => {
     return { model: m, name: m.type, qz, zsorted: zs, coverage: cov, pinball: pl, nCalib: zc.length, nTest: zt.length, sigmaH: sigH, zStd: Q.std(zc) };
   });
   const champ = res.reduce((a, b) => (b.pinball < a.pinball ? b : a));
-  const base = res[2];
+  const base = res.find(x => x.name.includes('baseline'));
   // directional probabilities: band = ±0.5 σ_h around anchor
   const zs = []; { const v = champ.model.filter(r); for (let t = nTr; t + k <= nTr + nCal; t += stride) zs.push(Math.log(closes[t + k] / closes[t]) / Math.sqrt(champ.model.horizonVar(v[t], k))); }
   const band = 0.5;

@@ -100,7 +100,9 @@ async function fetchChainAV(sym) {
     iv: o.implied_volatility != null ? +o.implied_volatility : null, oi: +o.open_interest || 0, vol: +o.volume || 0, updated: o.date ? Date.parse(o.date) : 0 })).filter(o => o.expiry <= lim), src: 'Alpha Vantage realtime' };
 }
 async function refreshOptions(force = false) {
-  if (!OPTCFG.key) { S.opt = { ...S.opt, status: 'not connected', chain: [], note: 'Add your MarketData.app token or Alpha Vantage premium key in the Options Flow tab. No option prices are invented.' }; return; }
+  if (!OPTCFG.key) { const fc = typeof chainFromFeed === 'function' ? chainFromFeed() : [];
+    if (fc.length) { S.opt = { ...S.opt, status: 'live', currency: 'USD', chain: fc, summaryT: Date.parse(S.feed.at), src: 'engine feed — ' + (S.feed.source || 'Nasdaq option book'), note: Q.usSession() !== 'RTH' ? 'US options market closed: quotes are from the last session.' : 'Nasdaq chain ≈15 min delayed (same source as your QuantSignal dashboard).' }; computeOptionsIntel(); return; }
+    S.opt = { ...S.opt, status: 'not connected', chain: [], note: 'Waiting for the engine feed (Nasdaq option chain). Optional: a MarketData.app token or Alpha Vantage premium key in the Options Flow tab for real-time chains.' }; return; }
   if (!force && S.opt.summaryT && Date.now() - S.opt.summaryT < OPTCFG.refresh * 1000) return;
   try {
     S.opt.status = 'loading'; const res = OPTCFG.provider === 'md' ? await fetchChainMD(S.sym) : await fetchChainAV(S.sym);

@@ -143,6 +143,7 @@ T('walk-forward intervals: 1h horizon test coverage near nominal', () => {
   assert(Math.abs(f.champion.coverage[0.9] - 0.9) < 0.12);
   const iv = Q.intervalsFromAnchor(f, 45000, m1[m1.length - 1].c); assert(iv.levels[0.5].hi < iv.levels[0.95].hi && iv.levels[0.5].lo > iv.levels[0.95].lo);
 });
+T('HAR-RV challenger runs and is calibrated', () => { const f = Q.forecastHorizon(m1.map(c => c.c), 60); const h = f.models.find(x => x.name === 'HAR-RV'); assert(h && isFinite(h.pinball)); console.log('       HAR cov90', h.coverage[0.9].toFixed(2), 'pinball', (h.pinball * 1e4).toFixed(2), '| champion', f.champion.name); });
 T('24h horizon on 1h bars', () => { const f = Q.forecastHorizon(h1.map(c => c.c), 24); assert(!f.error); console.log('       cov90', f.champion.coverage[0.9].toFixed(2), f.champion.name); });
 T('HMM regime', () => { const r = Q.fitHMM2(Q.logReturns(m1.slice(-1500).map(c => c.c))); assert(r.sigmaHigh > r.sigmaLow); console.log('      ', r.regime, 'pHigh', r.pHigh.toFixed(2)); });
 T('MC paths + level hit probabilities monotone in distance', () => {

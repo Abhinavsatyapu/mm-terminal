@@ -235,13 +235,13 @@ function R_pnl() {
 }
 function R_risk() {
   const p = portfolio(), c = S.cfg; const sc = Q.riskScenarios(p.pf); const of = S.of; const fwd = S.fc[60];
-  const lim = [['Max long inventory', fmt(S.paper?.ledger.maxLong || 0, 4), c.maxL], ['Max short inventory', fmt(-(S.paper?.ledger.maxShort || 0), 4), c.maxS], ['Net delta', fmt(p.netDelta, 4), c.ud], ['Gross notional', usd(p.notional, 0), usd(c.cap * c.lev, 0)], ['Margin utilisation', pct(p.util), c.mu + '%'],
+  const lim = [['Max long inventory', fmt(S.paper?.ledger.maxLong || 0, 4), c.maxL > 0 ? c.maxL : 'not set'], ['Max short inventory', fmt(-(S.paper?.ledger.maxShort || 0), 4), c.maxS > 0 ? c.maxS : 'not set'], ['Net delta', fmt(p.netDelta, 4), c.ud > 0 ? c.ud : (c.maxL > 0 ? c.maxL + ' (= max long)' : '—')], ['Gross notional', usd(p.notional, 0), usd(c.cap * c.lev, 0)], ['Margin utilisation', pct(p.util), c.mu + '%'],
     ['Liquidation (approx., isolated)', p.liq ? fp(p.liq) + ` (${pct(Math.abs(p.liq / p.m - 1))} away)` : '—', ''], ['Drawdown from peak', usd(p.eq - (S.peakEq || 0)), usd(-c.dd)], ['Day P&L', usd(p.eq - (S.dayStartEq ?? p.eq)), usd(-c.dloss)],
     ['Funding exposure / day', usd(-p.pos * (p.m || 0) * fundingPerHour() * 24), ''], ['Option Γ / vega / θ', `${fmt(p.op.gamma, 6)} / ${usd(p.op.vega)} / ${usd(p.op.theta)}`, ''],
     ['Nearest option expiry', S.optPos.length ? new Date(Math.min(...S.optPos.map(o => o.expiry))).toISOString().slice(0, 16) : '—', ''], ['Liquidity risk (depth ±0.5%)', of ? usd(of.d50.bid + of.d50.ask, 0) + (of.withdraw < -0.3 ? ' <span class="dn">WITHDRAWING</span>' : '') : '—', ''],
     ['Concentration', `100% ${S.sym}`, ''], ['Correlation / beta risk', `single-name book — market (SPY/QQQ) beta not hedged`, ''], ['US session / gap risk', Q.usSession(), 'RTH'], ['Model uncertainty (1h 90% PI test coverage)', fwd && !fwd.error ? pct(fwd.champion.coverage[0.9], 0) : '—', '90%']];
-  return `<div class="cols">${panel('Risk limits & exposures', tbl(['Metric', 'Current', 'Limit'], lim.map(r => `<tr><td>${r[0]}</td><td>${r[1]}</td><td>${r[2]}</td></tr>`)) + (S.kill.reasons.length ? `<div class="note e"><b>Risk-increasing quotes STOPPED:</b><br>${S.kill.reasons.map(esc).join('<br>')}</div>` : '<div class="note">All risk controls clear.</div>') + '<div class="note">Breaches stop new risk-increasing quotes only. Nothing is liquidated or hedged automatically — those require your explicit action.</div>')}
-   ${panel('Scenario-based portfolio valuation (full revaluation of options)', tbl(['Scenario', 'Price', 'Portfolio P&L'], sc.map(s => `<tr><td>${s.name}</td><td>${fp(s.S)}</td><td>${sgnUsd(s.pnl)}</td></tr>`)) + '<div class="note">Futures linear, options repriced with Black-76 at shocked spot and IV — not delta-approximated.</div>')}</div>`;
+  return `<div class="cols">${panel('Risk limits & exposures', tbl(['Metric', 'Current', 'Limit'], lim.map(r => `<tr><td style="white-space:normal">${r[0]}</td><td style="white-space:normal">${r[1]}</td><td>${r[2]}</td></tr>`)) + (S.kill.reasons.length ? `<div class="note e"><b>Risk-increasing quotes STOPPED:</b><br>${S.kill.reasons.map(esc).join('<br>')}</div>` : '<div class="note">All risk controls clear.</div>') + '<div class="note">Breaches stop new risk-increasing quotes only. Nothing is liquidated or hedged automatically — those require your explicit action.</div>')}
+   ${panel('Scenario-based portfolio valuation (full revaluation of options)', tbl(['Scenario', 'Price', 'Portfolio P&L'], sc.map(s => `<tr><td style="white-space:normal">${s.name}</td><td>${fp(s.S)}</td><td>${sgnUsd(s.pnl)}</td></tr>`)) + '<div class="note">Futures linear, options repriced with Black-76 at shocked spot and IV — not delta-approximated.</div>')}</div>`;
 }
 function R_intel() {
   const it = intelTable();
@@ -325,7 +325,7 @@ async function switchSym(sym) {
   venue().start(venueSym());
   const saved = store.get(`cfg2_${S.exch}_${S.dex}_${sym}`, null);
   await sleep(1500); const m = mid() || +(u?.ctx.markPx || 0);
-  if (saved) writeCfg(saved); else { const c = readCfg(); c.anchor = Q.roundTo(m, S.spec.tick); writeCfg(c); }
+  if (saved) writeCfg(saved); else { const c = readCfg(); c.anchor = +Q.roundTo(m, S.spec.tick).toFixed(pxd()); writeCfg(c); }
   applyCfg(false);
   await loadCandles(); await runForecast(); refreshOptions(true); renderActive();
   if (S.cfg.mode === 'paper') startPaper(true);
@@ -339,6 +339,7 @@ function applyCfg(userApproved) {
   else if (S.paper && userApproved) { const st = S.paper.strat; const tps = st.counters; st.cfg = { ...st.cfg, ...gridCfg() }; st.ledger.makerFee = S.cfg.maker / 100; st.ledger.takerFee = S.cfg.taker / 100; st.build(); st.counters = tps; st.slots.forEach(s => { if (tps.some(t => t.slot === s.id)) s.armed = false; }); log('Grid modification approved by user and applied to paper grid'); }
   if (S.cfg.mode !== 'paper' && S.paper) { log('Paper quoting paused (analytics mode). Book retained.'); }
   computeHits(); S.mcCache = null; S.stressCache = null;
+  if (typeof buildPlan === 'function') buildPlan().then(() => renderActive()).catch(() => {});
 }
 function init() {
   $('nav').innerHTML = TABS.map(([k, n]) => `<button data-t="${k}" class="${k === ACTIVE ? 'on' : ''}">${n}</button>`).join('');
@@ -347,7 +348,7 @@ function init() {
   $('applyCfg').onclick = () => { if (S.cfg.mode === 'paper' && S.paper && !confirm('Apply the edited grid to the running paper grid? (Open inventory and take-profits are kept.)')) return; applyCfg(true); renderActive(); };
   $('saveCfg').onclick = () => { store.set(`cfg2_${S.exch}_${S.dex}_${S.sym}`, readCfg()); log('Config saved'); };
   $('c_mode').onchange = () => applyCfg(false);
-  $('anchorLive').onclick = () => { const m = mid(); if (m) { $('c_anchor').value = Q.roundTo(m, S.spec.tick); } };
+  $('anchorLive').onclick = () => { const m = mid(); if (m) { $('c_anchor').value = +Q.roundTo(m, S.spec.tick).toFixed(pxd()); } };
   $('estop').onclick = () => { S.kill.estop = !S.kill.estop; $('estop').textContent = S.kill.estop ? '▶ RESUME (E-STOP ACTIVE)' : '■ EMERGENCY STOP'; log(S.kill.estop ? 'EMERGENCY STOP — all paper quoting halted, no new orders, positions untouched' : 'Emergency stop released by user', 'warn'); };
   S.cfg = readCfg();
   setInterval(renderHeader, 300);
