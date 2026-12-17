@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>MM Terminal — AI Market Making, Inventory & Options Hedging</title>
+<style>
+:root{--bg:#07090d;--p1:#0d1117;--p2:#131a23;--ln:#1f2a37;--tx:#d6dde6;--mu:#7d8a99;--ac:#f0a500;--up:#1fc27a;--dn:#f0545c;--bl:#4aa3ff;--vi:#a78bfa;--wa:#ffb020;
+--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;--sans:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,sans-serif}
+*{box-sizing:border-box}html,body{margin:0;background:var(--bg);color:var(--tx);font:12.5px/1.45 var(--sans);-webkit-text-size-adjust:100%}
+.mono,td,.num{font-family:var(--mono);font-variant-numeric:tabular-nums}
+header{position:sticky;top:0;z-index:20;background:#05070a;border-bottom:1px solid var(--ln);padding:6px 10px;display:flex;flex-wrap:wrap;gap:6px 14px;align-items:center}
+.brand{font-weight:800;letter-spacing:.06em;color:var(--ac)}.brand small{color:var(--mu);font-weight:500;letter-spacing:0}
+.kv{display:flex;flex-direction:column;min-width:70px}.kv b{font:600 14px var(--mono)}.kv span{font-size:10px;color:var(--mu);text-transform:uppercase;letter-spacing:.05em}
+select,input,button{font:12px var(--mono);background:var(--p2);color:var(--tx);border:1px solid var(--ln);border-radius:4px;padding:4px 6px}
+input{width:100%}input[type=checkbox]{width:auto}button{cursor:pointer;font-family:var(--sans);font-weight:600}button:hover{border-color:var(--ac)}
+button.pri{background:#3a2a00;border-color:var(--ac);color:var(--ac)}button.dng{background:#3a0b10;border-color:var(--dn);color:#ffb3b8}button.ok{background:#0b2e1f;border-color:var(--up);color:#9ff0c9}
+.pill{display:inline-block;padding:1px 7px;border-radius:9px;font:600 10.5px var(--mono);border:1px solid var(--ln)}
+.live{color:var(--up);border-color:#1a5c3e}.stale{color:var(--dn);border-color:#6b1d24;animation:bl 1s infinite}.warn{color:var(--wa);border-color:#6a4a00}.off{color:var(--mu)}
+@keyframes bl{50%{opacity:.4}}
+.up{color:var(--up)}.dn{color:var(--dn)}.mu{color:var(--mu)}.ac{color:var(--ac)}.wa{color:var(--wa)}.bl{color:var(--bl)}
+nav{display:flex;gap:2px;overflow-x:auto;background:#05070a;border-bottom:1px solid var(--ln);padding:0 6px;position:sticky;top:var(--hh,52px);z-index:19;scrollbar-width:none}
+nav button{background:none;border:0;border-bottom:2px solid transparent;border-radius:0;color:var(--mu);padding:8px 10px;white-space:nowrap}
+nav button.on{color:var(--ac);border-bottom-color:var(--ac)}
+#wrap{display:grid;grid-template-columns:290px 1fr;gap:8px;padding:8px}
+@media(max-width:1000px){#wrap{grid-template-columns:1fr}#side{order:2}}
+aside,.panel{background:var(--p1);border:1px solid var(--ln);border-radius:6px}
+aside{padding:8px;align-self:start;position:sticky;top:100px;max-height:calc(100vh - 110px);overflow:auto}
+@media(max-width:1000px){aside{position:static;max-height:none}}
+h3{margin:0;padding:7px 10px;font:700 11px var(--sans);text-transform:uppercase;letter-spacing:.08em;color:var(--ac);border-bottom:1px solid var(--ln);display:flex;justify-content:space-between;align-items:center;gap:8px}
+h4{margin:10px 0 4px;font:700 10.5px var(--sans);text-transform:uppercase;letter-spacing:.07em;color:var(--mu)}
+.pb{padding:8px 10px}.grid2{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:6px 8px}.grid3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px 8px}
+label{display:block;font-size:10.5px;color:var(--mu)}label input,label select{margin-top:2px}
+.cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:8px}.cols>.panel{min-width:0}
+.tab{display:none}.tab.on{display:grid;gap:8px}
+table{width:100%;border-collapse:collapse;font-size:11.5px}th{color:var(--mu);font:600 10px var(--sans);text-transform:uppercase;letter-spacing:.04em;text-align:right;padding:4px 6px;border-bottom:1px solid var(--ln);position:sticky;top:0;background:var(--p1)}
+th:first-child,td:first-child{text-align:left}td{padding:3px 6px;text-align:right;border-bottom:1px solid #121a24;white-space:nowrap}
+tr.hl td{background:#1b1607}.scroll{max-height:340px;overflow:auto}
+.big{font:700 22px var(--mono)}.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:6px}
+.kpi{background:var(--p2);border:1px solid var(--ln);border-radius:5px;padding:6px 8px}.kpi span{display:block;font-size:10px;color:var(--mu);text-transform:uppercase;letter-spacing:.04em}.kpi b{font:700 15px var(--mono)}
+canvas{width:100%;display:block}
+.note{font-size:11px;color:var(--mu);border-left:2px solid var(--ln);padding:2px 8px;margin:6px 0}.note.w{border-color:var(--wa);color:#e6c78a}.note.e{border-color:var(--dn);color:#ffb3b8}
+.rec{border:1px solid #5a4100;background:#151004;border-radius:6px;padding:8px 10px}.rec.no{border-color:#6b1d24;background:#1a070a}
+.ev li{margin:2px 0}.ev{padding-left:16px;margin:4px 0}
+.bar{height:6px;background:var(--p2);border-radius:3px;overflow:hidden}.bar i{display:block;height:100%}
+#log{font:11px var(--mono);max-height:420px;overflow:auto;white-space:pre-wrap}
+.row{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+details summary{cursor:pointer;color:var(--mu);font-size:11px}
+</style></head>
+<body>
+<header id="hdr">
+  <div class="brand">MM·TERMINAL <small>US stocks · AI market making · inventory · options hedging</small></div>
+  <span class="pill" title="Live prices: Hyperliquid xyz US-stock perps">US STOCKS · Hyperliquid perps</span>
+  <select id="sym"></select>
+  <div class="kv"><span>Mark</span><b id="hMark">—</b></div>
+  <div class="kv"><span>Bid / Ask</span><b id="hBA" class="mono" style="font-size:12px">—</b></div>
+  <div class="kv"><span>Spread</span><b id="hSpr">—</b></div>
+  <div class="kv"><span>Anchor</span><b id="hAnchor" class="ac">—</b></div>
+  <div class="kv"><span>Regime</span><b id="hReg">—</b></div>
+  <div class="kv"><span>US session</span><b id="hSess">—</b></div>
+  <div class="kv"><span>Feed</span><b id="hFeed"><span class="pill off">idle</span></b></div>
+  <div class="kv"><span>Engine</span><b id="hMode"><span class="pill warn">ANALYTICS</span></b></div>
+  <button class="dng" id="estop" style="margin-left:auto">■ EMERGENCY STOP</button>
+</header>
+<nav id="nav"></nav>
+<div id="wrap">
+<aside id="side">
+  <h3>Market-making config <span class="pill" id="cfgMode">MANUAL</span></h3>
+  <div class="pb">
+    <div class="row" style="margin-bottom:6px"><label style="flex:1">Engine mode<select id="c_mode"><option value="analytics">Analytics only (no orders)</option><option value="paper">Paper trading</option><option value="live" disabled>Live trading (disabled)</option></select></label></div>
+    <div class="grid2">
+      <label>Anchor price<input id="c_anchor" type="number" step="any"></label>
+      <label>&nbsp;<button id="anchorLive" style="width:100%">= live mid</button></label>
+      <label>First bid offset %<input id="c_bidOff" type="number" step="any" value="0.15"></label>
+      <label>First ask offset %<input id="c_askOff" type="number" step="any" value="0.15"></label>
+      <label>Grid step %<input id="c_step" type="number" step="any" value="0.15"></label>
+      <label>Round-trip target %<input id="c_target" type="number" step="any" value="0.2"></label>
+      <label># bid levels<input id="c_nBid" type="number" value="6"></label>
+      <label># ask levels<input id="c_nAsk" type="number" value="6"></label>
+      <label>Shares / bid level<input id="c_qBid" type="number" step="any" min="0" placeholder="enter shares"></label>
+      <label>Shares / ask level<input id="c_qAsk" type="number" step="any" min="0" placeholder="enter shares"></label>
+      <label style="grid-column:1/-1">Custom bid sizes per level (optional, shares, comma-separated — level 1 first)<input id="c_lBid" type="text" inputmode="decimal" placeholder="e.g. 10, 15, 20, 30"></label>
+      <label style="grid-column:1/-1">Custom ask sizes per level (optional)<input id="c_lAsk" type="text" inputmode="decimal" placeholder="e.g. 10, 15, 20, 30"></label>
+      <label>Qty growth / level<input id="c_growth" type="number" step="any" value="1"></label>
+      <label>Inventory skew (0–1)<input id="c_skew" type="number" step="any" value="0.5"></label>
+      <label>Max long inventory (shares)<input id="c_maxL" type="number" step="any" min="0" placeholder="enter shares"></label>
+      <label>Max short inventory (shares)<input id="c_maxS" type="number" step="any" min="0" placeholder="enter shares"></label>
+      <label>Allow short inventory<select id="c_short"><option value="1">yes</option><option value="0">no (long-only)</option></select></label>
+      <label>Quote hours<select id="c_rth"><option value="1">US regular hours only</option><option value="0">24/7 (perp off-hours)</option></select></label>
+      <label>Fill model<select id="c_through"><option value="1">trade-through 1 tick</option><option value="0">touch</option><option value="3">through 3 ticks</option></select></label>
+    </div>
+    <h4>Costs</h4>
+    <div class="grid2">
+      <label>Maker fee %<input id="c_maker" type="number" step="any" value="0.015"></label>
+      <label>Taker fee %<input id="c_taker" type="number" step="any" value="0.045"></label>
+      <label>Expected slippage bp<input id="c_slip" type="number" step="any" value="0.5"></label>
+      <label>Adverse-selection bp<input id="c_adv" type="number" step="any" value="0.5"></label>
+      <label>Funding/hr % (override)<input id="c_fund" type="number" step="any" placeholder="live"></label>
+      <label>Accounting<select id="c_acct"><option>FIFO</option><option>LIFO</option></select></label>
+    </div>
+    <h4>Capital & risk limits</h4>
+    <div class="grid2">
+      <label>Capital (USD)<input id="c_cap" type="number" value="50000"></label>
+      <label>Leverage limit<input id="c_lev" type="number" step="any" value="5"></label>
+      <label>Strategy profit target $<input id="c_ptgt" type="number" value="1000"></label>
+      <label>Max daily loss $<input id="c_dloss" type="number" value="500"></label>
+      <label>Max drawdown $<input id="c_dd" type="number" value="1000"></label>
+      <label>Max margin util %<input id="c_mu" type="number" value="60"></label>
+      <label>Max unhedged delta (shares)<input id="c_ud" type="number" step="any" min="0" placeholder="= max long"></label>
+      <label>Max hedge premium $<input id="c_hp" type="number" value="500"></label>
+      <label>Max holding (hours)<input id="c_hold" type="number" value="24"></label>
+      <label>Stale-data limit (s)<input id="c_stale" type="number" value="10"></label>
+    </div>
+    <div id="sizeWarn" class="note w" style="display:none"></div>
+    <div class="row" style="margin-top:8px"><button class="pri" id="applyCfg">Apply config to grid</button><button id="saveCfg">Save</button></div>
+    <div class="note">Your inputs are the source of truth. AI recommendations never overwrite them — they appear in the <b>AI Recommendation</b> tab and need your “Approve & apply” click.</div>
+  </div>
+</aside>
+<main id="main"></main>
+</div>
+<script>/*CORE*/</script>
+<script>/*APP*/</script>
+</body></html>

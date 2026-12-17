@@ -1,0 +1,28 @@
+name: mm-engine
+# Market-data engine for MM-Terminal (US stocks). Two loop jobs cover the US session in both EST and EDT;
+# off-hours runs take one snapshot (pre-market GEX / after-close book). Output: branch `feed`.
+on:
+  schedule:
+    - cron: "15 13 * * 1-5"   # loop A: pre-market -> early afternoon ET
+    - cron: "50 18 * * 1-5"   # loop B: afternoon -> close (queues behind A)
+    - cron: "30 22 * * 1-5"   # after-close snapshot
+  workflow_dispatch:
+    inputs:
+      once: { description: "Run a single cycle", default: "0" }
+concurrency: { group: mm-engine, cancel-in-progress: false }
+permissions: { contents: write }
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 20 }
+      - name: Engine loop
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ONCE: ${{ github.event.inputs.once || '0' }}
+          DATA_DIR: /tmp/qs
+          UW_API_KEY: ${{ secrets.UW_API_KEY }}
+        run: node engine/loop.js
