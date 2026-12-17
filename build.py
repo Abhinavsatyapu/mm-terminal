@@ -6,5 +6,5 @@ sh=sh.replace('<script>/*CORE*/</script>','<script>\n'+core+'\n</script>').repla
 print(len(sh))
 
 import os
-os.makedirs('cloudflare',exist_ok=True)
-open('cloudflare/index.html','w').write(sh)
+os.makedirs('cloudflare/public',exist_ok=True)
+open('cloudflare/public/index.html','w').write(sh)

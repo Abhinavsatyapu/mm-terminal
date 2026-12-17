@@ -1,0 +1,7 @@
+{
+  "name": "mm-terminal",
+  "main": "cloudflare/worker.js",
+  "compatibility_date": "2026-12-01",
+  "assets": { "directory": "./cloudflare/public", "binding": "ASSETS" },
+  "vars": { "FEED_REPO": "Abhinavsatyapu/mm-terminal" }
+}
