@@ -39,15 +39,15 @@ const bsGamma = (S, K, T, iv) => { if (!(S > 0 && K > 0 && T > 0 && iv > 0)) ret
 const YH = { cookie: null, crumb: null, at: 0 };
 async function yahooSession(force = false) {
   if (!force && YH.crumb && Date.now() - YH.at < 30 * 60e3) return YH;
-  const r1 = await fetch("https://fc.yahoo.com/", { headers: UA, redirect: "manual", signal: AbortSignal.timeout(10000) }).catch(() => null);
+  const r1 = await fetch("https://fc.yahoo.com/", { headers: { "User-Agent": UA["User-Agent"], Accept: "text/html,*/*" }, redirect: "manual", signal: AbortSignal.timeout(10000) }).catch(() => null);
   const sc = r1 && (r1.headers.getSetCookie ? r1.headers.getSetCookie() : [r1.headers.get("set-cookie")]).filter(Boolean).map(c => c.split(";")[0]).join("; ");
-  const r2 = await fetch("https://query2.finance.yahoo.com/v1/test/getcrumb", { headers: { ...UA, Cookie: sc || "" }, signal: AbortSignal.timeout(10000) });
+  const r2 = await fetch("https://query2.finance.yahoo.com/v1/test/getcrumb", { headers: { "User-Agent": UA["User-Agent"], Accept: "*/*", Cookie: sc || "" }, signal: AbortSignal.timeout(10000) });
   const crumb = (await r2.text()).trim(); if (r2.status !== 200 || !crumb || crumb.length > 40 || crumb.includes("<")) throw new Error("Yahoo crumb HTTP " + r2.status);
   Object.assign(YH, { cookie: sc, crumb, at: Date.now() }); return YH;
 }
 async function yahooOpt(t, date) {
   for (let i = 0; i < 2; i++) { const s2 = await yahooSession(i > 0);
-    const r = await fetch(`https://query2.finance.yahoo.com/v7/finance/options/${encodeURIComponent(t)}?crumb=${encodeURIComponent(s2.crumb)}${date ? "&date=" + date : ""}`, { headers: { ...UA, Cookie: s2.cookie || "" }, signal: AbortSignal.timeout(12000) });
+    const r = await fetch(`https://query2.finance.yahoo.com/v7/finance/options/${encodeURIComponent(t)}?crumb=${encodeURIComponent(s2.crumb)}${date ? "&date=" + date : ""}`, { headers: { "User-Agent": UA["User-Agent"], Accept: "*/*", Cookie: s2.cookie || "" }, signal: AbortSignal.timeout(12000) });
     if (r.status === 401 || r.status === 403) continue; if (r.status === 429) { await sleep(1500); continue; } if (!r.ok) throw new Error("Yahoo options HTTP " + r.status);
     const j = await r.json(); const res = j.optionChain && j.optionChain.result && j.optionChain.result[0]; if (!res) throw new Error("Yahoo: empty chain"); return res; }
   throw new Error("Yahoo options refused");
