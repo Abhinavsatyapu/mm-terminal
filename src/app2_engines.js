@@ -96,6 +96,7 @@ async function loadCandles() {
   const v = venue(), s = venueSym();
   try {
     const [c1, c2] = await Promise.all([HL.candles(s, '1m', 5000), HL.candles(s, '1h', 5000)]);
+    if (venueSym() !== s) return; // symbol changed while loading — discard
     S.candles1m = c1; S.candles1h = c2; S.tCandles = Date.now(); log(`Candles loaded: ${c1.length}×1m, ${c2.length}×1h (Hyperliquid ${venueSym()})`);
   } catch (e) { log('Candle history failed: ' + e.message, 'err'); }
 }
@@ -107,7 +108,9 @@ async function runForecast() {
   // MC paths (1m GARCH-FHS) for level-hit probabilities up to 24h
   const f60 = S.fc[60]; if (f60 && !f60.error) {
     const S0 = mid() || c1[c1.length - 1];
-    S.sim = Q.simulatePaths({ S0, garch: f60.garch, vNext: f60.vNextGarch, resid: f60.stdResid, steps: 1440, nPaths: 400, seed: 11, scale: Q.clamp(f60.champion.zStd || 1, 0.7, 1.6) });
+    const rr = Q.logReturns(c1.slice(-1500)).filter(isFinite); const med = Q.quantileSorted([...rr].sort((a, b) => a - b), 0.5);
+    const mad = Q.quantileSorted(rr.map(x => Math.abs(x - med)).sort((a, b) => a - b), 0.5) * 1.4826; const maxVar = mad > 0 ? 9 * mad * mad : Infinity; // ≤3× robust 1m σ
+    S.sim = Q.simulatePaths({ S0, garch: f60.garch, vNext: f60.vNextGarch, resid: f60.stdResid, steps: 1440, nPaths: 400, seed: 11, scale: Q.clamp(f60.champion.zStd || 1, 0.7, 1.6), maxVar });
     S.simT = Date.now();
   }
   S.fcT = Date.now(); computeHits();

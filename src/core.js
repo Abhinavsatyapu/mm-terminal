@@ -195,14 +195,15 @@ Q.intervalsFromAnchor = (fc, anchor, ref) => { // ref = current price the foreca
 };
 
 /* Monte-Carlo paths (filtered historical simulation, GARCH dynamics, zero drift) */
-Q.simulatePaths = ({ S0, garch, vNext, resid, steps, nPaths, seed = 7, scale = 1, volMult = 1 }) => {
+Q.simulatePaths = ({ S0, garch, vNext, resid, steps, nPaths, seed = 7, scale = 1, volMult = 1, maxVar = Infinity }) => {
   const rnd = Q.rng(seed); const out = new Float64Array(nPaths * steps); const R = resid.length;
   for (let p = 0; p < nPaths; p++) {
-    let v = vNext * volMult * volMult, lp = Math.log(S0);
+    let v = vNext * volMult * volMult, lp = Math.log(S0); const vCap = Math.max(v, (garch.omega * volMult * volMult) / Math.max(1e-6, 1 - Math.min(0.999, garch.alpha + garch.beta))) * 16; // variance ceiling = 4× long-run σ
+    const vc = Math.min(vCap, maxVar * volMult * volMult); v = Math.min(v, vc);
     for (let s = 0; s < steps; s++) {
-      const e = resid[(rnd() * R) | 0] * scale; const x = Math.sqrt(v) * e;
+      const e = Math.max(-6, Math.min(6, resid[(rnd() * R) | 0] * scale)); const x = Math.sqrt(v) * e;
       lp += x - 0.5 * v; out[p * steps + s] = Math.exp(lp);
-      v = garch.omega * volMult * volMult + garch.alpha * x * x + garch.beta * v;
+      v = Math.min(vc, garch.omega * volMult * volMult + garch.alpha * x * x + garch.beta * v);
     }
   }
   return { paths: out, steps, nPaths, S0 };

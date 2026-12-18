@@ -2,7 +2,7 @@
 const CFG_FIELDS = { mode: 's', anchor: 'n', bidOff: 'n', askOff: 'n', step: 'n', target: 'n', nBid: 'n', nAsk: 'n', qBid: 'n', qAsk: 'n', growth: 'n', skew: 'n', maxL: 'n', maxS: 'n', short: 's', through: 'n',
   rth: 's', maker: 'n', taker: 'n', slip: 'n', adv: 'n', fund: 's', acct: 's', cap: 'n', lev: 'n', ptgt: 'n', lBid: 's', lAsk: 's', dloss: 'n', dd: 'n', mu: 'n', ud: 'n', hp: 'n', hold: 'n', stale: 'n' };
 function readCfg() { const c = {}; for (const [k, t] of Object.entries(CFG_FIELDS)) { const el = $('c_' + k); if (!el) continue; c[k] = t === 'n' ? parseFloat(el.value) : el.value; } return c; }
-function writeCfg(c) { for (const k of Object.keys(CFG_FIELDS)) if (c[k] != null && $('c_' + k)) $('c_' + k).value = c[k]; }
+function writeCfg(c) { for (const k of Object.keys(CFG_FIELDS)) if (c[k] != null && $('c_' + k)) { let v = c[k]; if (CFG_FIELDS[k] === 'n' && typeof v === 'number' && isFinite(v)) v = +v.toFixed(k === 'anchor' ? (typeof pxd === 'function' ? pxd() : 4) : 6); $('c_' + k).value = v; } }
 const parseList = t => (t || '').split(/[,\s]+/).filter(Boolean).map(Number).filter(x => isFinite(x) && x >= 0);
 /* returns a message if the user has not entered the share sizes the grid needs (no defaults are assumed) */
 function needSizes(c = S.cfg) {
@@ -114,7 +114,7 @@ function subSim(nP, steps, S0) { const sim = S.sim; const out = new Float64Array
   for (let p = 0; p < nP; p++) for (let s = 0; s < steps; s++) out[p * steps + s] = sim.paths[p * sim.steps + s] * k; return { paths: out, steps, nPaths: nP, S0 }; }
 async function runRecommendation() {
   if (S.recBusy) return; const f60 = S.fc[60], f240 = S.fc[240];
-  if (needSizes()) { S.rec = { status: 'waiting', msg: needSizes() }; return; }
+  const unsized = !!needSizes(); // no sizes entered: rank spreads/levels per 1 share per level (P&L scales ~linearly with size)
   if (!S.sim || !f60 || f60.error) { S.rec = { status: 'waiting', msg: 'Waiting for forecast engine (needs candle history).' }; return; }
   S.recBusy = true; const t0 = performance.now();
   try {
@@ -124,11 +124,12 @@ async function runRecommendation() {
     const cst = { ...costs(), fundingPerStep: fundingPerHour() / 60 };
     const minTarget = 2 * c.maker + (c.slip * 2 + adv * 2) / 100; // % needed to break even per round trip
     const cands = [];
-    for (const sm of [0.15, 0.25, 0.4, 0.6]) for (const n of [4, 6, 10]) for (const tm of [1, 1.5]) for (const gr of [1, 1.25]) {
+    for (const sm of [0.15, 0.25, 0.4, 0.6]) for (const n of [4, 6, 10]) for (const tm of [1, 1.5]) for (const gr of (unsized ? [1] : [1, 1.25])) {
       const step = Q.roundTo(sig * sm, 0.001); const target = Q.roundTo(step * tm, 0.001); if (target <= minTarget) continue;
-      const unitL = c.maxL / ((gr === 1 ? n : (gr ** n - 1) / (gr - 1))), unitS = (c.short === '0' ? 0 : c.maxS) / ((gr === 1 ? n : (gr ** n - 1) / (gr - 1)));
-      cands.push({ step, target, n, gr, cfg: { ...gridCfg(c, m), bidOffsetPct: step, askOffsetPct: step, stepPct: step, targetPct: target, nBid: n, nAsk: c.short === '0' ? n : n, qtyListBid: [], qtyListAsk: [], qtyBid: Q.floorTo(unitL, S.spec.lot) || S.spec.lot, qtyAsk: Q.floorTo(unitS, S.spec.lot) || S.spec.lot, qtyGrowth: gr, advSelBp: adv } }); }
-    const manual = { manual: true, cfg: { ...gridCfg(c), advSelBp: adv } };
+      const unitL = unsized ? 1 : c.maxL / ((gr === 1 ? n : (gr ** n - 1) / (gr - 1))), unitS = unsized ? (c.short === '0' ? 0 : 1) : (c.short === '0' ? 0 : c.maxS) / ((gr === 1 ? n : (gr ** n - 1) / (gr - 1)));
+      const uMax = unsized ? { maxLong: n, maxShort: c.short === '0' ? 0 : n } : {};
+      cands.push({ step, target, n, gr, cfg: { ...gridCfg(c, m), bidOffsetPct: step, askOffsetPct: step, stepPct: step, targetPct: target, nBid: n, nAsk: c.short === '0' ? n : n, qtyListBid: [], qtyListAsk: [], qtyBid: Q.floorTo(unitL, S.spec.lot) || S.spec.lot, qtyAsk: Q.floorTo(unitS, S.spec.lot) || S.spec.lot, qtyGrowth: gr, advSelBp: adv, ...uMax } }); }
+    const mc0 = gridCfg(c, unsized ? m : undefined); const manual = { manual: true, cfg: unsized ? { ...mc0, qtyListBid: [], qtyListAsk: [], qtyBid: 1, qtyAsk: c.short === '0' ? 0 : 1, qtyGrowth: 1, maxLong: mc0.nBid, maxShort: c.short === '0' ? 0 : mc0.nAsk, advSelBp: adv } : { ...mc0, advSelBp: adv } };
     const all = [manual, ...cands];
     for (let i = 0; i < all.length; i++) { all[i].res = Q.mcGridEval(all[i].cfg, sim, cst); all[i].res.outs = null; all[i].score = all[i].res.mean + lam * all[i].res.cvar5; S.recProgress = (i + 1) / all.length; await sleep(0); }
     const ranked = cands.filter(x => x.res).sort((a, b) => b.score - a.score); const best = ranked[0];
@@ -139,16 +140,18 @@ async function runRecommendation() {
       if (best.res.pLoss > 0.6) noTrade.push(`Probability of loss over 4h is ${pct(best.res.pLoss, 0)}`); }
     if (S.hmm?.pHigh > 0.85 && Math.abs(S.of?.flow5 || 0) > 0.5) noTrade.push('High-volatility regime with strongly one-sided aggressor flow (toxic flow)');
     const iv = Q.intervalsFromAnchor(f60, c.anchor, m), iv4 = f240 && !f240.error ? Q.intervalsFromAnchor(f240, c.anchor, m) : null;
-    let hedge = null; if (best && S.opt.chain.length) { const inv = Math.max(best.res.p95Long, 0) || c.maxL; hedge = hedgeFor(inv, Math.max(1, c.hold / 24)); }
-    S.rec = { status: 'ok', t: Date.now(), ms: performance.now() - t0, mid: m, best, ranked: ranked.slice(0, 8), manual, adv, liveAdv, minTarget, lam, noTrade, doNotMM: noTrade.length > 0, iv, iv4, hedge, sig, nCands: cands.length };
+    let hedge = null; if (best && S.opt.chain.length && !unsized) { const inv = Math.max(best.res.p95Long, 0) || c.maxL; hedge = hedgeFor(inv, Math.max(1, c.hold / 24)); }
+    S.rec = { status: 'ok', t: Date.now(), ms: performance.now() - t0, mid: m, best, ranked: ranked.slice(0, 8), manual, adv, liveAdv, minTarget, lam, noTrade, doNotMM: noTrade.length > 0, iv, iv4, hedge, sig, nCands: cands.length, unsized, anchorGap: c.anchor ? (m / c.anchor - 1) * 100 : null };
   } catch (e) { S.rec = { status: 'error', msg: e.message }; log('Recommendation error: ' + e.message, 'err'); }
   S.recBusy = false; S.recProgress = null;
 }
 function applyRecommendation() {
   const b = S.rec?.best; if (!b) return;
-  if (!confirm(`Apply AI grid to your config?\n\nstep ${b.step}% · target ${b.target}% · ${b.n} levels/side · qty bid ${b.cfg.qtyBid} ask ${b.cfg.qtyAsk} · growth ${b.gr}\nanchor → ${fp(S.rec.mid)}\n\nYour previous config is saved and can be restored.`)) return;
+  const un = S.rec.unsized;
+  if (!confirm(`Apply AI grid to your config?\n\nstep ${b.step}% · target ${b.target}% · ${b.n} levels/side${un ? '' : ` · qty bid ${b.cfg.qtyBid} ask ${b.cfg.qtyAsk} · growth ${b.gr}`}\nanchor → ${fp(S.rec.mid)}${un ? '\n\nShare sizes are NOT set — enter your own sizes and max inventory afterwards.' : ''}\n\nYour previous config is saved and can be restored.`)) return;
   store.set('cfg_prev', S.cfg);
-  const nc = { ...S.cfg, anchor: S.rec.mid, bidOff: b.step, askOff: b.step, step: b.step, target: b.target, nBid: b.n, nAsk: b.n, qBid: b.cfg.qtyBid, qAsk: b.cfg.qtyAsk, growth: b.gr, lBid: '', lAsk: '' };
+  const nc = un ? { ...S.cfg, anchor: Q.roundTo(S.rec.mid, S.spec.tick), bidOff: b.step, askOff: b.step, step: b.step, target: b.target, nBid: b.n, nAsk: b.n }
+    : { ...S.cfg, anchor: Q.roundTo(S.rec.mid, S.spec.tick), bidOff: b.step, askOff: b.step, step: b.step, target: b.target, nBid: b.n, nAsk: b.n, qBid: b.cfg.qtyBid, qAsk: b.cfg.qtyAsk, growth: b.gr, lBid: '', lAsk: '' };
   writeCfg(nc); applyCfg(true); log('AI recommendation APPROVED and applied by user');
 }
 

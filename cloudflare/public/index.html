@@ -38,7 +38,7 @@ tr.hl td{background:#1b1607}.scroll{max-height:340px;overflow:auto}
 .kpi{background:var(--p2);border:1px solid var(--ln);border-radius:5px;padding:6px 8px}.kpi span{display:block;font-size:10px;color:var(--mu);text-transform:uppercase;letter-spacing:.04em}.kpi b{font:700 15px var(--mono)}
 canvas{width:100%;display:block}
 .note{font-size:11px;color:var(--mu);border-left:2px solid var(--ln);padding:2px 8px;margin:6px 0}.note.w{border-color:var(--wa);color:#e6c78a}.note.e{border-color:var(--dn);color:#ffb3b8}
-.rec{border:1px solid #5a4100;background:#151004;border-radius:6px;padding:8px 10px}.rec.no{border-color:#6b1d24;background:#1a070a}
+.rec{border:1px solid #5a4100;background:#151004;border-radius:6px;padding:8px 10px}.rec.no{border-color:#6b1d24;background:#1a070a}.rec table{width:100%;table-layout:fixed}.rec td{white-space:normal;word-break:break-word;vertical-align:top}.rec td:first-child{width:46%;color:#8b95a5}
 .ev li{margin:2px 0}.ev{padding-left:16px;margin:4px 0}
 .bar{height:6px;background:var(--p2);border-radius:3px;overflow:hidden}.bar i{display:block;height:100%}
 #log{font:11px var(--mono);max-height:420px;overflow:auto;white-space:pre-wrap}
@@ -315,14 +315,15 @@ Q.intervalsFromAnchor = (fc, anchor, ref) => { // ref = current price the foreca
 };
 
 /* Monte-Carlo paths (filtered historical simulation, GARCH dynamics, zero drift) */
-Q.simulatePaths = ({ S0, garch, vNext, resid, steps, nPaths, seed = 7, scale = 1, volMult = 1 }) => {
+Q.simulatePaths = ({ S0, garch, vNext, resid, steps, nPaths, seed = 7, scale = 1, volMult = 1, maxVar = Infinity }) => {
   const rnd = Q.rng(seed); const out = new Float64Array(nPaths * steps); const R = resid.length;
   for (let p = 0; p < nPaths; p++) {
-    let v = vNext * volMult * volMult, lp = Math.log(S0);
+    let v = vNext * volMult * volMult, lp = Math.log(S0); const vCap = Math.max(v, (garch.omega * volMult * volMult) / Math.max(1e-6, 1 - Math.min(0.999, garch.alpha + garch.beta))) * 16; // variance ceiling = 4× long-run σ
+    const vc = Math.min(vCap, maxVar * volMult * volMult); v = Math.min(v, vc);
     for (let s = 0; s < steps; s++) {
-      const e = resid[(rnd() * R) | 0] * scale; const x = Math.sqrt(v) * e;
+      const e = Math.max(-6, Math.min(6, resid[(rnd() * R) | 0] * scale)); const x = Math.sqrt(v) * e;
       lp += x - 0.5 * v; out[p * steps + s] = Math.exp(lp);
-      v = garch.omega * volMult * volMult + garch.alpha * x * x + garch.beta * v;
+      v = Math.min(vc, garch.omega * volMult * volMult + garch.alpha * x * x + garch.beta * v);
     }
   }
   return { paths: out, steps, nPaths, S0 };
@@ -1202,6 +1203,7 @@ async function loadCandles() {
   const v = venue(), s = venueSym();
   try {
     const [c1, c2] = await Promise.all([HL.candles(s, '1m', 5000), HL.candles(s, '1h', 5000)]);
+    if (venueSym() !== s) return; // symbol changed while loading — discard
     S.candles1m = c1; S.candles1h = c2; S.tCandles = Date.now(); log(`Candles loaded: ${c1.length}×1m, ${c2.length}×1h (Hyperliquid ${venueSym()})`);
   } catch (e) { log('Candle history failed: ' + e.message, 'err'); }
 }
@@ -1213,7 +1215,9 @@ async function runForecast() {
   // MC paths (1m GARCH-FHS) for level-hit probabilities up to 24h
   const f60 = S.fc[60]; if (f60 && !f60.error) {
     const S0 = mid() || c1[c1.length - 1];
-    S.sim = Q.simulatePaths({ S0, garch: f60.garch, vNext: f60.vNextGarch, resid: f60.stdResid, steps: 1440, nPaths: 400, seed: 11, scale: Q.clamp(f60.champion.zStd || 1, 0.7, 1.6) });
+    const rr = Q.logReturns(c1.slice(-1500)).filter(isFinite); const med = Q.quantileSorted([...rr].sort((a, b) => a - b), 0.5);
+    const mad = Q.quantileSorted(rr.map(x => Math.abs(x - med)).sort((a, b) => a - b), 0.5) * 1.4826; const maxVar = mad > 0 ? 9 * mad * mad : Infinity; // ≤3× robust 1m σ
+    S.sim = Q.simulatePaths({ S0, garch: f60.garch, vNext: f60.vNextGarch, resid: f60.stdResid, steps: 1440, nPaths: 400, seed: 11, scale: Q.clamp(f60.champion.zStd || 1, 0.7, 1.6), maxVar });
     S.simT = Date.now();
   }
   S.fcT = Date.now(); computeHits();
@@ -1293,7 +1297,7 @@ function intelTable() {
 const CFG_FIELDS = { mode: 's', anchor: 'n', bidOff: 'n', askOff: 'n', step: 'n', target: 'n', nBid: 'n', nAsk: 'n', qBid: 'n', qAsk: 'n', growth: 'n', skew: 'n', maxL: 'n', maxS: 'n', short: 's', through: 'n',
   rth: 's', maker: 'n', taker: 'n', slip: 'n', adv: 'n', fund: 's', acct: 's', cap: 'n', lev: 'n', ptgt: 'n', lBid: 's', lAsk: 's', dloss: 'n', dd: 'n', mu: 'n', ud: 'n', hp: 'n', hold: 'n', stale: 'n' };
 function readCfg() { const c = {}; for (const [k, t] of Object.entries(CFG_FIELDS)) { const el = $('c_' + k); if (!el) continue; c[k] = t === 'n' ? parseFloat(el.value) : el.value; } return c; }
-function writeCfg(c) { for (const k of Object.keys(CFG_FIELDS)) if (c[k] != null && $('c_' + k)) $('c_' + k).value = c[k]; }
+function writeCfg(c) { for (const k of Object.keys(CFG_FIELDS)) if (c[k] != null && $('c_' + k)) { let v = c[k]; if (CFG_FIELDS[k] === 'n' && typeof v === 'number' && isFinite(v)) v = +v.toFixed(k === 'anchor' ? (typeof pxd === 'function' ? pxd() : 4) : 6); $('c_' + k).value = v; } }
 const parseList = t => (t || '').split(/[,\s]+/).filter(Boolean).map(Number).filter(x => isFinite(x) && x >= 0);
 /* returns a message if the user has not entered the share sizes the grid needs (no defaults are assumed) */
 function needSizes(c = S.cfg) {
@@ -1405,7 +1409,7 @@ function subSim(nP, steps, S0) { const sim = S.sim; const out = new Float64Array
   for (let p = 0; p < nP; p++) for (let s = 0; s < steps; s++) out[p * steps + s] = sim.paths[p * sim.steps + s] * k; return { paths: out, steps, nPaths: nP, S0 }; }
 async function runRecommendation() {
   if (S.recBusy) return; const f60 = S.fc[60], f240 = S.fc[240];
-  if (needSizes()) { S.rec = { status: 'waiting', msg: needSizes() }; return; }
+  const unsized = !!needSizes(); // no sizes entered: rank spreads/levels per 1 share per level (P&L scales ~linearly with size)
   if (!S.sim || !f60 || f60.error) { S.rec = { status: 'waiting', msg: 'Waiting for forecast engine (needs candle history).' }; return; }
   S.recBusy = true; const t0 = performance.now();
   try {
@@ -1415,11 +1419,12 @@ async function runRecommendation() {
     const cst = { ...costs(), fundingPerStep: fundingPerHour() / 60 };
     const minTarget = 2 * c.maker + (c.slip * 2 + adv * 2) / 100; // % needed to break even per round trip
     const cands = [];
-    for (const sm of [0.15, 0.25, 0.4, 0.6]) for (const n of [4, 6, 10]) for (const tm of [1, 1.5]) for (const gr of [1, 1.25]) {
+    for (const sm of [0.15, 0.25, 0.4, 0.6]) for (const n of [4, 6, 10]) for (const tm of [1, 1.5]) for (const gr of (unsized ? [1] : [1, 1.25])) {
       const step = Q.roundTo(sig * sm, 0.001); const target = Q.roundTo(step * tm, 0.001); if (target <= minTarget) continue;
-      const unitL = c.maxL / ((gr === 1 ? n : (gr ** n - 1) / (gr - 1))), unitS = (c.short === '0' ? 0 : c.maxS) / ((gr === 1 ? n : (gr ** n - 1) / (gr - 1)));
-      cands.push({ step, target, n, gr, cfg: { ...gridCfg(c, m), bidOffsetPct: step, askOffsetPct: step, stepPct: step, targetPct: target, nBid: n, nAsk: c.short === '0' ? n : n, qtyListBid: [], qtyListAsk: [], qtyBid: Q.floorTo(unitL, S.spec.lot) || S.spec.lot, qtyAsk: Q.floorTo(unitS, S.spec.lot) || S.spec.lot, qtyGrowth: gr, advSelBp: adv } }); }
-    const manual = { manual: true, cfg: { ...gridCfg(c), advSelBp: adv } };
+      const unitL = unsized ? 1 : c.maxL / ((gr === 1 ? n : (gr ** n - 1) / (gr - 1))), unitS = unsized ? (c.short === '0' ? 0 : 1) : (c.short === '0' ? 0 : c.maxS) / ((gr === 1 ? n : (gr ** n - 1) / (gr - 1)));
+      const uMax = unsized ? { maxLong: n, maxShort: c.short === '0' ? 0 : n } : {};
+      cands.push({ step, target, n, gr, cfg: { ...gridCfg(c, m), bidOffsetPct: step, askOffsetPct: step, stepPct: step, targetPct: target, nBid: n, nAsk: c.short === '0' ? n : n, qtyListBid: [], qtyListAsk: [], qtyBid: Q.floorTo(unitL, S.spec.lot) || S.spec.lot, qtyAsk: Q.floorTo(unitS, S.spec.lot) || S.spec.lot, qtyGrowth: gr, advSelBp: adv, ...uMax } }); }
+    const mc0 = gridCfg(c, unsized ? m : undefined); const manual = { manual: true, cfg: unsized ? { ...mc0, qtyListBid: [], qtyListAsk: [], qtyBid: 1, qtyAsk: c.short === '0' ? 0 : 1, qtyGrowth: 1, maxLong: mc0.nBid, maxShort: c.short === '0' ? 0 : mc0.nAsk, advSelBp: adv } : { ...mc0, advSelBp: adv } };
     const all = [manual, ...cands];
     for (let i = 0; i < all.length; i++) { all[i].res = Q.mcGridEval(all[i].cfg, sim, cst); all[i].res.outs = null; all[i].score = all[i].res.mean + lam * all[i].res.cvar5; S.recProgress = (i + 1) / all.length; await sleep(0); }
     const ranked = cands.filter(x => x.res).sort((a, b) => b.score - a.score); const best = ranked[0];
@@ -1430,16 +1435,18 @@ async function runRecommendation() {
       if (best.res.pLoss > 0.6) noTrade.push(`Probability of loss over 4h is ${pct(best.res.pLoss, 0)}`); }
     if (S.hmm?.pHigh > 0.85 && Math.abs(S.of?.flow5 || 0) > 0.5) noTrade.push('High-volatility regime with strongly one-sided aggressor flow (toxic flow)');
     const iv = Q.intervalsFromAnchor(f60, c.anchor, m), iv4 = f240 && !f240.error ? Q.intervalsFromAnchor(f240, c.anchor, m) : null;
-    let hedge = null; if (best && S.opt.chain.length) { const inv = Math.max(best.res.p95Long, 0) || c.maxL; hedge = hedgeFor(inv, Math.max(1, c.hold / 24)); }
-    S.rec = { status: 'ok', t: Date.now(), ms: performance.now() - t0, mid: m, best, ranked: ranked.slice(0, 8), manual, adv, liveAdv, minTarget, lam, noTrade, doNotMM: noTrade.length > 0, iv, iv4, hedge, sig, nCands: cands.length };
+    let hedge = null; if (best && S.opt.chain.length && !unsized) { const inv = Math.max(best.res.p95Long, 0) || c.maxL; hedge = hedgeFor(inv, Math.max(1, c.hold / 24)); }
+    S.rec = { status: 'ok', t: Date.now(), ms: performance.now() - t0, mid: m, best, ranked: ranked.slice(0, 8), manual, adv, liveAdv, minTarget, lam, noTrade, doNotMM: noTrade.length > 0, iv, iv4, hedge, sig, nCands: cands.length, unsized, anchorGap: c.anchor ? (m / c.anchor - 1) * 100 : null };
   } catch (e) { S.rec = { status: 'error', msg: e.message }; log('Recommendation error: ' + e.message, 'err'); }
   S.recBusy = false; S.recProgress = null;
 }
 function applyRecommendation() {
   const b = S.rec?.best; if (!b) return;
-  if (!confirm(`Apply AI grid to your config?\n\nstep ${b.step}% · target ${b.target}% · ${b.n} levels/side · qty bid ${b.cfg.qtyBid} ask ${b.cfg.qtyAsk} · growth ${b.gr}\nanchor → ${fp(S.rec.mid)}\n\nYour previous config is saved and can be restored.`)) return;
+  const un = S.rec.unsized;
+  if (!confirm(`Apply AI grid to your config?\n\nstep ${b.step}% · target ${b.target}% · ${b.n} levels/side${un ? '' : ` · qty bid ${b.cfg.qtyBid} ask ${b.cfg.qtyAsk} · growth ${b.gr}`}\nanchor → ${fp(S.rec.mid)}${un ? '\n\nShare sizes are NOT set — enter your own sizes and max inventory afterwards.' : ''}\n\nYour previous config is saved and can be restored.`)) return;
   store.set('cfg_prev', S.cfg);
-  const nc = { ...S.cfg, anchor: S.rec.mid, bidOff: b.step, askOff: b.step, step: b.step, target: b.target, nBid: b.n, nAsk: b.n, qBid: b.cfg.qtyBid, qAsk: b.cfg.qtyAsk, growth: b.gr, lBid: '', lAsk: '' };
+  const nc = un ? { ...S.cfg, anchor: Q.roundTo(S.rec.mid, S.spec.tick), bidOff: b.step, askOff: b.step, step: b.step, target: b.target, nBid: b.n, nAsk: b.n }
+    : { ...S.cfg, anchor: Q.roundTo(S.rec.mid, S.spec.tick), bidOff: b.step, askOff: b.step, step: b.step, target: b.target, nBid: b.n, nAsk: b.n, qBid: b.cfg.qtyBid, qAsk: b.cfg.qtyAsk, growth: b.gr, lBid: '', lAsk: '' };
   writeCfg(nc); applyCfg(true); log('AI recommendation APPROVED and applied by user');
 }
 
@@ -2133,28 +2140,30 @@ async function runMC() {
 function R_rec() {
   const r = S.rec; const ctl = `<div class="row"><label style="width:200px">Risk aversion λ (score = E + λ·CVaR)<input id="lam" type="number" step="0.1" value="${$('lam')?.value || 0.5}"></label><button class="pri" onclick="runRecommendation().then(renderActive)">Re-run now</button>${S.recBusy ? `<span class="wa">optimising… ${pct(S.recProgress || 0, 0)}</span>` : `<span class="mu">auto every 60s · last ${ago(r?.t)}</span>`}</div>`;
   if (!r || r.status !== 'ok') return panel('AI market-making recommendation', ctl + `<div class="note">${r?.msg || 'pending forecast'}</div>`);
-  const b = r.best, mres = r.manual.res; const hd = r.hedge?.best;
+  const b = r.best, mres = r.manual.res; const hd = r.hedge?.best; const U = r.unsized ? ' <span class="mu">per 1 sh/level</span>' : '';
+  const banner = (r.unsized ? `<div class="note w">No share sizes entered — spreads, step, target and levels are ranked using <b>1 share per level</b>; dollar figures are per 1 share per level and scale with your size. Approving applies only spread/step/levels/anchor; you enter the share sizes.</div>` : '')
+    + (r.anchorGap != null && Math.abs(r.anchorGap) > 2 * r.sig ? `<div class="note e">Your saved anchor ${fp(S.cfg.anchor)} is ${sgn(r.anchorGap, 2)}% from the live price — stale. Tap <b>= live mid</b> or approve below to re-anchor at ${fp(r.mid)}.</div>` : '');
   const head = r.doNotMM ? `<div class="rec no"><div class="big dn">DO NOT MARKET MAKE — RISK IS TOO HIGH</div><ul class="ev">${r.noTrade.map(x => `<li>${esc(x)}</li>`).join('')}</ul><div class="mu">The best candidate is still shown for reference; applying it is not recommended.</div></div>` : '';
   const card = b ? `<div class="rec" style="margin-top:6px"><table>
    <tr><td>Anchor (live mid)</td><td>${fp(r.mid)}</td></tr><tr><td>Predicted upside / downside (1h, 80%)</td><td><span class="up">${fp(r.iv.levels[0.8].hi)}</span> / <span class="dn">${fp(r.iv.levels[0.8].lo)}</span></td></tr>
    ${r.iv4 ? `<tr><td>Predicted upside / downside (4h, 80%)</td><td><span class="up">${fp(r.iv4.levels[0.8].hi)}</span> / <span class="dn">${fp(r.iv4.levels[0.8].lo)}</span></td></tr>` : ''}
    <tr><td>Recommended bid / ask spread (first level)</td><td>${b.step}% / ${b.step}%</td></tr><tr><td>Grid levels</td><td>${b.n} bids / ${S.cfg.short === '0' ? 0 : b.n} asks · step ${b.step}%</td></tr>
-   <tr><td>Quantity per bid / ask (growth ×${b.gr})</td><td>${fmt(b.cfg.qtyBid, 4)} / ${fmt(b.cfg.qtyAsk, 4)}</td></tr><tr><td>Round-trip target</td><td>${b.target}%</td></tr>
-   <tr><td>Max long / short inventory (your limits)</td><td>${S.cfg.maxL} / ${S.cfg.short === '0' ? 0 : S.cfg.maxS}</td></tr>
-   <tr><td>Expected net futures P&L (4h)</td><td>${sgnUsd(b.res.mean)} <span class="mu">(median ${usd(b.res.median)})</span></td></tr>
-   <tr><td>Maximum adverse scenario (CVaR 5%)</td><td>${sgnUsd(b.res.cvar5)}</td></tr><tr><td>P(loss) · expected round trips</td><td>${pct(b.res.pLoss, 0)} · ${fmt(b.res.meanRT, 1)}</td></tr>
-   <tr><td>Recommended hedge</td><td>${hd ? esc(hd.name) : (S.opt.status === 'unavailable' ? 'no options market' : '—')}</td></tr>
+   <tr><td>Quantity per bid / ask</td><td>${r.unsized ? '<span class="wa">your choice — enter in config</span>' : `${fmt(b.cfg.qtyBid, 4)} / ${fmt(b.cfg.qtyAsk, 4)} (growth ×${b.gr})`}</td></tr><tr><td>Round-trip target</td><td>${b.target}%</td></tr>
+   <tr><td>Max long / short inventory (your limits)</td><td>${r.unsized ? '<span class="wa">not set</span>' : `${S.cfg.maxL} / ${S.cfg.short === '0' ? 0 : S.cfg.maxS}`}</td></tr>
+   <tr><td>Expected net futures P&L (4h)</td><td>${sgnUsd(b.res.mean)} <span class="mu">(median ${usd(b.res.median)})</span>${U}</td></tr>
+   <tr><td>Maximum adverse scenario (CVaR 5%)</td><td>${sgnUsd(b.res.cvar5)}${U}</td></tr><tr><td>P(loss) · expected round trips</td><td>${pct(b.res.pLoss, 0)} · ${fmt(b.res.meanRT, 1)}</td></tr>
+   <tr><td>Recommended hedge</td><td>${hd ? esc(hd.name) : r.unsized ? '<span class="mu">sized once you enter max inventory</span>' : (S.opt.status === 'unavailable' ? 'no options market' : '—')}</td></tr>
    ${hd ? `<tr><td>Hedge cost (live quotes) · hedged CVaR</td><td>${usd(hd.cost)} · ${usd(hd.cvar5)} <span class="mu">(for ${fmt(r.hedge.inv, 4)} units, 95th-pct inventory)</span></td></tr>` : ''}
    <tr><td>Risk / reward (E / |CVaR|)</td><td>${fmt(b.res.mean / Math.abs(b.res.cvar5 || 1), 2)}</td></tr></table>
-   ${r.doNotMM ? '' : `<div class="row" style="margin-top:6px"><button class="pri" onclick="applyRecommendation()">Approve & apply grid</button><span class="mu">Requires your approval; previous config is saved.</span></div>`}</div>` : '';
+   ${r.doNotMM ? '' : `<div class="row" style="margin-top:6px"><button class="pri" onclick="applyRecommendation()">Approve & apply grid</button><span class="mu">Requires your approval; previous config is saved.${r.unsized ? ' Sizes stay blank for you to fill.' : ''}</span></div>`}</div>` : '';
   const why = b ? `<h4>Why this spread?</h4><div>1h σ = ${fmt(r.sig, 3)}%. Step ${b.step}% (${fmt(b.step / r.sig, 2)}σ) was the best of ${r.nCands} candidates on 120 simulated 4h paths. Break-even target after fees, ${fmt(S.cfg.slip, 2)}bp slippage and ${fmt(r.adv, 2)}bp adverse selection${r.liveAdv != null ? ' (live markout estimate)' : ' (config — live estimate warming up)'} is ${fmt(r.minTarget, 3)}%.</div>
-   <h4>Why this quantity & levels?</h4><div>Sizes split your max inventory across ${b.n} levels (growth ×${b.gr}) so the grid can absorb a move to ${fp(Q.ladderTable(b.cfg).lowestBid)} without breaching the ${S.cfg.maxL} limit. 95th-pct peak long inventory in simulation: ${fmt(b.res.p95Long, 4)}.</div>
+   <h4>Why this quantity & levels?</h4><div>${r.unsized ? `${b.n} levels per side covers about ${fmt(b.n * b.step / r.sig, 1)}σ of 1h movement. Enter your max inventory to get sizes split across the levels.` : `Sizes split your max inventory across ${b.n} levels (growth ×${b.gr}) so the grid can absorb a move to ${fp(Q.ladderTable(b.cfg).lowestBid)} without breaching the ${S.cfg.maxL} limit. 95th-pct peak long inventory in simulation: ${fmt(b.res.p95Long, 4)}.`}</div>
    <h4>Why this hedge?</h4><div>${hd ? `Best risk-adjusted of ${r.hedge.all.length} candidates (incl. no hedge) at λ=${r.lam}: E ${usd(hd.expected)}, CVaR ${usd(hd.cvar5)} vs unhedged ${usd(r.hedge.unhedged.cvar5)}.` : 'No options data for this market.'}</div>
    <h4>What can go wrong?</h4><ul class="ev"><li>One-directional trend: inventory accumulates to the limit without round trips (see stress tests).</li><li>Volatility regime change makes the 1h σ stale — the model refits every 5 minutes.</li><li>Real adverse selection exceeding ${fmt(r.adv, 2)}bp; queue position (fills assumed only on trade-through).</li><li>Gap/oracle jumps (equity perps outside US hours).</li></ul>
    <h4>Invalidation conditions</h4><ul class="ev"><li>Price leaves the 95% 1h band (${fp(r.iv.levels[0.95].lo)} – ${fp(r.iv.levels[0.95].hi)}).</li><li>HMM high-vol probability > 85% with one-sided flow, stale data, or any risk limit breach.</li><li>Live markout > ${fmt(b.target * 50, 1)}bp (half the target).</li></ul>` : '';
   const cmp = tbl(['Config', 'Step %', 'Target %', 'Levels', 'Growth', 'E[4h]', 'CVaR5', 'P(loss)', 'RTs', 'Score'], [`<tr class="hl"><td>Your manual config</td><td>${S.cfg.step}</td><td>${S.cfg.target}</td><td>${S.cfg.nBid}</td><td>${S.cfg.growth}</td><td>${sgnUsd(mres.mean)}</td><td>${usd(mres.cvar5)}</td><td>${pct(mres.pLoss, 0)}</td><td>${fmt(mres.meanRT, 1)}</td><td>${fmt(r.manual.score, 2)}</td></tr>`,
     ...r.ranked.map((x, i) => `<tr><td>#${i + 1}</td><td>${x.step}</td><td>${x.target}</td><td>${x.n}</td><td>${x.gr}</td><td>${sgnUsd(x.res.mean)}</td><td>${usd(x.res.cvar5)}</td><td>${pct(x.res.pLoss, 0)}</td><td>${fmt(x.res.meanRT, 1)}</td><td>${fmt(x.score, 2)}</td></tr>`)]);
-  return `<div class="cols">${panel('AI market-making recommendation', ctl + head + card)}${panel('Explanation', why)}</div>${panel('Candidates vs your manual config (same simulated paths)', cmp)}`;
+  return `<div class="cols">${panel('AI market-making recommendation', ctl + banner + head + card)}${panel('Explanation', why)}</div>${panel('Candidates vs your manual config (same simulated paths)', cmp)}`;
 }
 function R_opt() {
   const o = S.opt, I = o.intel; const st = `<span class="pill ${o.status === 'live' ? 'live' : o.status === 'error' ? 'stale' : 'off'}">${o.status}</span>`;
