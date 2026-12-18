@@ -24,7 +24,7 @@ function cboe() { const opts = []; for (const e of exps) { const ymd = e.toISOSt
   return { timestamp: new Date().toISOString(), data: { symbol: 'NVDA', current_price: S, options: opts } }; }
 function yv7(dateQ) { const ds = exps.map(e => Math.floor(e / 1000)); const d = dateQ ? +dateQ : ds[0]; const e = new Date(d * 1000); const T = (e - now) / 864e5 / 365; const calls = [], puts = [];
   for (let K = 110; K <= 165; K += 2.5) { const c = MM.bs(S, K, T, 0.5, 'C').price, p = MM.bs(S, K, T, 0.5, 'P').price;
-    calls.push({ strike: K, bid: c * 0.98, ask: c * 1.02 + 0.01, lastPrice: c, impliedVolatility: 0.5, openInterest: K >= S ? Math.round(4000 * Math.exp(-((K - 145) ** 2) / 60) + 200) : 300, volume: 120 });
+    calls.push({ strike: K, bid: c * 0.98, ask: c * 1.02 + 0.01, lastPrice: global.__cyc2 ? c * 1.02 + 0.01 : c, impliedVolatility: 0.5, openInterest: K >= S ? Math.round(4000 * Math.exp(-((K - 145) ** 2) / 60) + 200) : 300, volume: global.__cyc2 ? 520 : 120 });
     puts.push({ strike: K, bid: p * 0.98, ask: p * 1.02 + 0.01, lastPrice: p, impliedVolatility: 0.5, openInterest: K <= S ? Math.round(1500 * Math.exp(-((K - 125) ** 2) / 60) + 100) : 100, volume: 90 }); }
   return { optionChain: { result: [{ quote: { regularMarketPrice: S }, expirationDates: ds, options: [{ expirationDate: d, calls, puts }] }] } }; }
 const YMODE = process.env.YMODE || 'yahoo';
@@ -34,7 +34,7 @@ global.fetch = async (url) => { const u0 = String(url);
   if (u0.includes('/v7/finance/options/')) { const d = /date=(\d+)/.exec(u0); return { ok: true, status: 200, json: async () => yv7(d && d[1]), headers: { get: () => null } }; } const u = String(url); const body = u.includes('cdn.cboe.com/api/global/delayed_quotes/options') ? cboe() : u.includes('api.nasdaq.com') && u.includes('option-chain') ? nasdaq() : u.includes('/v8/finance/chart/') ? yahoo(/interval=(\w+)/.exec(u)[1], /range=(\w+)/.exec(u)[1]) : null;
   return { ok: !!body, status: body ? 200 : 404, json: async () => body, text: async () => JSON.stringify(body), headers: { get: () => null, getSetCookie: () => [] } }; };
 (async () => {
-  const eng = require('../run.js'); const idx = await eng.cycle();
+  const eng = require('../run.js'); await eng.cycle(); global.__cyc2 = true; const idx = await eng.cycle();
   const f = JSON.parse(fs.readFileSync(tmp + '/out/feed/NVDA.json'));
   assert(!idx.errors.NVDA, JSON.stringify(idx.errors));
   assert(f.gex && f.gex.norm > 0.1, 'call-heavy book -> positive GEX norm: ' + JSON.stringify(f.gex));
@@ -44,6 +44,6 @@ global.fetch = async (url) => { const u0 = String(url);
   assert(f.expiries && f.expiries.length >= 1);
   if (nyParts(now).trading && nyParts(now).mins > 580 && nyParts(now).mins < 960) { assert(f.flow && f.flow.rvol5 > 0, 'rvol ' + JSON.stringify(f.flow)); assert(f.gai && f.gai.up && f.gai.down); }
   assert(fs.existsSync(tmp + '/out/feed/NVDA.bars5.json'));
-  assert(f.source.startsWith(process.env.YMODE === 'cboe' ? 'Cboe' : 'Yahoo'), 'source: ' + f.source); assert(f.chain.length > 100, 'multi-expiry chain ' + f.chain.length); assert(f.expTab.length >= 2 && f.expTab[0].net > 0 && f.expTab[0].lo < S && f.expTab[0].hi > S, JSON.stringify(f.expTab[0])); assert(f.gexLog.length >= 1);
+  assert(f.source.startsWith(process.env.YMODE === 'cboe' ? 'Cboe' : 'Yahoo'), 'source: ' + f.source); assert(f.chain.length > 100, 'multi-expiry chain ' + f.chain.length); assert(f.expTab.length >= 2 && f.expTab[0].net > 0 && f.expTab[0].lo < S && f.expTab[0].hi > S, JSON.stringify(f.expTab[0])); assert(f.gexLog.length >= 1); if (process.env.YMODE !== 'cboe') { assert(f.optFlow && !f.optFlow.warming && f.optFlow.cycle.callAsk > 0 && f.optFlow.cycle.net > 0, JSON.stringify(f.optFlow && f.optFlow.cycle)); console.log('optflow', JSON.stringify(f.optFlow.cycle), JSON.stringify(f.optFlow.top[0])); }
   console.log('engine OK:', JSON.stringify({ gex: f.gex.norm, terrain: f.map.terrain, flip: f.map.flip, cw: f.map.callWall, pw: f.map.putWall, rvol: f.flow && f.flow.rvol5, gaiUp: f.gai && f.gai.up.verdict, src: f.source, contracts: f.chain.length, iv: f.iv }));
 })().catch(e => { console.error('FAIL', e); process.exit(1); });

@@ -58,7 +58,7 @@ async function yahooChain(t) {
   const blocks = []; for (const d of dates) { try { const res = d === (first.expirationDates || [])[0] && first.options && first.options[0] ? first : await yahooOpt(t, d); if (res.options && res.options[0]) blocks.push([d, res.options[0]]); } catch (e) { if (!blocks.length) throw e; } }
   const legs = []; for (const [d, b] of blocks) { const expIso = new Date(d * 1000).toISOString().slice(0, 10), exp = Date.parse(expIso + "T21:00:00Z");
     for (const [cp, rows] of [["C", b.calls || []], ["P", b.puts || []]]) for (const o of rows) { const bid = +o.bid || 0, ask = +o.ask || 0;
-      legs.push({ cp, K: +o.strike, exp, expIso, oi: +o.openInterest || 0, vol: +o.volume || 0, bid, ask, mid: bid > 0 && ask >= bid ? (bid + ask) / 2 : +o.lastPrice || 0, iv: +o.impliedVolatility || null }); } }
+      legs.push({ cp, K: +o.strike, exp, expIso, oi: +o.openInterest || 0, vol: +o.volume || 0, bid, ask, last: +o.lastPrice || 0, lastAt: (+o.lastTradeDate || 0) * 1000, mid: bid > 0 && ask >= bid ? (bid + ask) / 2 : +o.lastPrice || 0, iv: +o.impliedVolatility || null }); } }
   if (legs.length < 20) throw new Error("Yahoo: chain too small (" + legs.length + ")");
   return { spot: S, source: `Yahoo options (~15 min delayed) · ${blocks.length} expiries ≤45d`, legs };
 }
@@ -146,12 +146,25 @@ async function one(t, ctxSpy, now, uw) {
   if (gex) { glog.push([np.mins, r4(gex.norm), Math.round(gex.net), terr.callWall, terr.putWall]); fs.writeFileSync(glf, JSON.stringify(glog.slice(-200))); }
   const gsf = path.join(STATE, `gamma-sessions-${t}.json`); let gs = fs.existsSync(gsf) ? JSON.parse(fs.readFileSync(gsf, "utf8")) : [];
   if (gex && np.trading) { gs = gs.filter(x => x.day !== today); gs.push({ day: today, norm: r4(gex.norm) }); gs = gs.slice(-20); fs.writeFileSync(gsf, JSON.stringify(gs)); }
+  // free options flow: new volume per contract since the previous cycle, side inferred from the last trade vs bid/ask
+  const ofp = path.join(STATE, `optvol-${today}-${t}.json`); const prevV = fs.existsSync(ofp) ? JSON.parse(fs.readFileSync(ofp, "utf8")) : null; const curV = {}; const prints = [];
+  const agg = { callAsk: 0, callBid: 0, callMid: 0, putAsk: 0, putBid: 0, putMid: 0 };
+  for (const o of chain.legs) { const key = o.cp + o.K + o.expIso; curV[key] = o.vol || 0; if (!prevV || prevV.v[key] == null) continue; const dv = (o.vol || 0) - prevV.v[key]; if (!(dv > 0)) continue;
+    const px = o.last || o.mid || 0; const prem = dv * px * 100; const spr = o.ask > o.bid && o.bid > 0 ? o.ask - o.bid : null;
+    const side = spr == null ? "mid" : px >= o.ask - 0.25 * spr ? "ask" : px <= o.bid + 0.25 * spr ? "bid" : "mid"; agg[(o.cp === "C" ? "call" : "put") + side[0].toUpperCase() + side.slice(1)] += prem;
+    prints.push({ c: `${o.expIso} ${o.K}${o.cp}`, cp: o.cp, K: o.K, exp: o.expIso, dv, px: r4(px), prem: Math.round(prem), side, otm: o.cp === "C" ? o.K > S : o.K < S }); }
+  fs.writeFileSync(ofp, JSON.stringify({ at: now, v: curV }));
+  const dayf = path.join(STATE, `optflow-day-${today}-${t}.json`); const day = fs.existsSync(dayf) ? JSON.parse(fs.readFileSync(dayf, "utf8")) : { callAsk: 0, callBid: 0, callMid: 0, putAsk: 0, putBid: 0, putMid: 0, n: 0 };
+  if (prevV) { for (const k of Object.keys(agg)) day[k] += agg[k]; day.n++; fs.writeFileSync(dayf, JSON.stringify(day)); }
+  const net = x => x.callAsk + x.putBid - x.callBid - x.putAsk; // bullish premium: calls bought + puts sold − calls sold − puts bought
+  const optFlow = prevV ? { windowMin: Math.round((now - prevV.at) / 6e4 * 10) / 10, cycle: { ...Object.fromEntries(Object.entries(agg).map(([k, v]) => [k, Math.round(v)])), net: Math.round(net(agg)) },
+    day: { ...Object.fromEntries(Object.entries(day).map(([k, v]) => [k, Math.round(v)])), net: Math.round(net(day)) }, top: prints.sort((a, b) => b.prem - a.prem).slice(0, 15) } : { warming: true };
   const feat = f => f && { kind: f.kind, lo: f.lo, hi: f.hi, peak: f.peak, size: Math.round(f.size) };
   const out = { symbol: t, at: new Date(now).toISOString(), spot: S, source: chain.source, gex: gex && { norm: r4(gex.norm), net: Math.round(gex.net), call: Math.round(gex.call), put: Math.round(gex.put) },
     map: { terrain: terr.terrain, loc: terr.loc, score: r4(terr.score), flip: r4(terr.flip), callWall: terr.callWall, putWall: terr.putWall, above: feat(terr.above), below: feat(terr.below), aboveDist: r4(terr.aboveDist), belowDist: r4(terr.belowDist), openAir: terr.openAir, features: terr.features.slice(0, 8).map(feat),
       ladder: rows.filter(r => Math.abs(r.K / S - 1) <= 0.12).map(r => [r.K, Math.round(r.net)]) },
     customerFlow: cflow ? { custDelta: r4(cflow.custDelta), custGammaAbove: r4(cflow.custGammaAbove) } : null,
-    iv: M.ivBuckets(chain, now), expiries: M.expiriesOf(chain, now, 6), expTab, gexLog: glog.slice(-80), gammaSessions: gs, flow: fl, gai, uwFlow: uw ? (uw._error ? { error: uw._error } : (uw[t] || []).slice(0, 25)) : null, chain: chainOut, error: err };
+    iv: M.ivBuckets(chain, now), expiries: M.expiriesOf(chain, now, 6), expTab, gexLog: glog.slice(-80), gammaSessions: gs, optFlow, flow: fl, gai, uwFlow: uw ? (uw._error ? { error: uw._error } : (uw[t] || []).slice(0, 25)) : null, chain: chainOut, error: err };
   fs.writeFileSync(path.join(OUT, "feed", t + ".json"), JSON.stringify(out));
   try { const months = fs.existsSync(HIST) ? fs.readdirSync(HIST).filter(m => /^\d{4}-\d{2}$/.test(m)).sort().slice(-3) : []; const lines = [];
     for (const m of months) { const hf2 = path.join(HIST, m, t + ".csv"); if (fs.existsSync(hf2)) { const L = fs.readFileSync(hf2, "utf8").trim().split("\n"); lines.push(...(lines.length ? L.slice(1) : L)); } }
