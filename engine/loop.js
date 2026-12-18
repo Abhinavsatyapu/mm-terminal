@@ -7,7 +7,7 @@ const { nyParts } = require("./vendor/simbroker");
 const MAX_MS = (+process.env.MAX_MINUTES || 330) * 60e3, t0 = Date.now();
 const sh = c => execSync(c, { stdio: "inherit", shell: "/bin/bash" });
 const publish = () => sh(`cd out && rm -rf .git && git init -q -b feed && git add -A && git -c user.name=mm-engine -c user.email=mm-engine@users.noreply.github.com commit -qm "feed $(date -u +%FT%TZ)" && git push -qf "https://x-access-token:$GITHUB_TOKEN@github.com/$GITHUB_REPOSITORY.git" feed`);
-const saveHistory = () => { try { sh(`git add history state && (git diff --cached --quiet || (git -c user.name=mm-engine -c user.email=mm-engine@users.noreply.github.com commit -qm "engine history $(date -u +%FT%TZ)" && git pull -q --rebase && git push -q))`); } catch (e) { console.error("history push failed", e.message); } };
+const saveHistory = () => { try { sh(`git config user.name mm-engine && git config user.email mm-engine@users.noreply.github.com && git add history state && (git diff --cached --quiet || (git -c user.name=mm-engine -c user.email=mm-engine@users.noreply.github.com commit -qm "engine history $(date -u +%FT%TZ)" && git pull -q --rebase && git push -q))`); } catch (e) { console.error("history push failed", e.message); } };
 async function redispatch() { // workflow_dispatch from GITHUB_TOKEN is allowed to start a new run
   const r = await fetch(`https://api.github.com/repos/${process.env.GITHUB_REPOSITORY}/actions/workflows/engine.yml/dispatches`, { method: "POST",
     headers: { Authorization: "Bearer " + process.env.GITHUB_TOKEN, Accept: "application/vnd.github+json", "User-Agent": "mm-engine" }, body: JSON.stringify({ ref: process.env.GITHUB_REF_NAME || "main" }) });
@@ -20,7 +20,7 @@ async function redispatch() { // workflow_dispatch from GITHUB_TOKEN is allowed 
     try { await cycle(); publish(); } catch (e) { console.error("cycle failed", e.message); }
     if (Date.now() - lastHist > 30 * 60e3) { saveHistory(); lastHist = Date.now(); }
     if (process.env.ONCE === "1" || Date.now() - t0 > MAX_MS) break;
-    try { const head = execSync(`git ls-remote https://github.com/${process.env.GITHUB_REPOSITORY}.git refs/heads/main`).toString().split(/\s/)[0]; if (head && process.env.GITHUB_SHA && head !== process.env.GITHUB_SHA && /engine|workflow/.test(execSync(`git fetch -q --depth 2 origin main && git diff --name-only ${process.env.GITHUB_SHA} FETCH_HEAD || true`).toString())) { console.log("newer engine code on main — handing over"); break; } } catch { }
+    try { const head = execSync(`git ls-remote https://github.com/${process.env.GITHUB_REPOSITORY}.git refs/heads/main`).toString().split(/\s/)[0]; if (head && process.env.GITHUB_SHA && head !== process.env.GITHUB_SHA && /^(engine\/|\.github\/workflows\/)/m.test(execSync(`git fetch -q --depth 2 origin main && git diff --name-only ${process.env.GITHUB_SHA} FETCH_HEAD || true`).toString())) { console.log("newer engine code on main — handing over"); break; } } catch { }
     const gap = rth ? 45e3 : n.trading ? 5 * 60e3 : 15 * 60e3; // RTH ≈ every 1–2 min incl. cycle time; pre/after-hours 5 min; nights 15 min
     await new Promise(r => setTimeout(r, Math.max(5e3, gap - (Date.now() - started))));
   }
