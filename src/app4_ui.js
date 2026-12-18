@@ -377,6 +377,17 @@ function hbar(el) {
     el.addEventListener('scroll', () => { const o = el.scrollWidth - el.clientWidth; rg.value = o > 0 ? Math.round(el.scrollLeft / o * 1000) : 0; }, { passive: true }); }
   const rg = bar.querySelector('input'); rg.value = Math.round(el.scrollLeft / over * 1000);
 }
+/* auto-update: if a newer build is deployed, reload (or offer to) so the iPad never sits on a cached version */
+const BUILD_ID = '__BUILD_ID__';
+async function checkUpdate() {
+  if (!/^https?:/.test(location.protocol)) return;
+  try { const t = await (await fetch(location.pathname + '?v=' + Date.now(), { cache: 'no-store' })).text(); const m = t.match(/const BUILD_ID = '([0-9a-f]{10})'/);
+    if (m && m[1] !== BUILD_ID && !$('updBar')) { const ae = document.activeElement, typing = ae && ['INPUT', 'SELECT', 'TEXTAREA'].includes(ae.tagName);
+      if (!typing && S.mon?.status === 'off') { location.replace(location.pathname + '?v=' + m[1]); return; }
+      const d = document.createElement('div'); d.id = 'updBar'; d.style.cssText = 'position:fixed;bottom:12px;left:50%;transform:translateX(-50%);z-index:99;background:#f0a500;color:#000;padding:10px 16px;border-radius:8px;font-weight:600;cursor:pointer';
+      d.textContent = 'New version of MM-Terminal available — tap to update'; d.onclick = () => location.replace(location.pathname + '?v=' + m[1]); document.body.appendChild(d); } } catch { }
+}
+setTimeout(checkUpdate, 5000); setInterval(checkUpdate, 120000); document.addEventListener('visibilitychange', () => { if (!document.hidden) checkUpdate(); });
 function attachHBars() { hbar($('nav')); document.querySelectorAll('#main .scroll').forEach(hbar); }
 window.addEventListener('resize', () => setTimeout(attachHBars, 50));
 function renderActive(force = true) {
