@@ -3,13 +3,14 @@
 /* ---------- order-flow engine ---------- */
 const OF = {
   cvd: 0, walls: new Map(), wallEvents: [], depthHist: [], markQ: [], markouts: [], icLog: store.get('icLog_of', []), lastMid: null,
-  reset() { this.bars1 = []; this.cvd = 0; this.walls = new Map(); this.wallEvents = []; this.depthHist = []; this.markQ = []; this.markouts = []; this.icLog = []; }
+  reset() { this.snaps = []; this.bars1 = []; this.cvd = 0; this.walls = new Map(); this.wallEvents = []; this.depthHist = []; this.markQ = []; this.markouts = []; this.icLog = []; }
 };
 function mid() { return S.mkt.bid && S.mkt.ask ? (S.mkt.bid + S.mkt.ask) / 2 : S.mkt.last; }
 function onBook(bids, asks, t, rest = false) {
   S.book = { bids, asks, t }; S.mkt.bid = bids[0]?.[0]; S.mkt.ask = asks[0]?.[0]; S.mkt.tBook = Date.now(); S.mkt.restFallback = rest;
   if (!S.mkt.src) S.mkt.src = 'Hyperliquid xyz';
   trackWalls();
+  const now = Date.now(), D = OF.snaps || (OF.snaps = []); if (!D.length || now - D[D.length - 1].t >= 1000) { D.push({ t: now, mid: (bids[0]?.[0] + asks[0]?.[0]) / 2, b: bids.slice(0, 25), a: asks.slice(0, 25) }); while (D.length && D[0].t < now - 240e3) D.shift(); }
 }
 function onTrade(px, sz, side, t) {
   const prev = S.mkt.last ?? px; S.mkt.last = px; S.mkt.tTrade = Date.now();

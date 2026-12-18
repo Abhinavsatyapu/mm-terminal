@@ -1109,13 +1109,14 @@ async function refreshOptions(force = false) {
 /* ---------- order-flow engine ---------- */
 const OF = {
   cvd: 0, walls: new Map(), wallEvents: [], depthHist: [], markQ: [], markouts: [], icLog: store.get('icLog_of', []), lastMid: null,
-  reset() { this.bars1 = []; this.cvd = 0; this.walls = new Map(); this.wallEvents = []; this.depthHist = []; this.markQ = []; this.markouts = []; this.icLog = []; }
+  reset() { this.snaps = []; this.bars1 = []; this.cvd = 0; this.walls = new Map(); this.wallEvents = []; this.depthHist = []; this.markQ = []; this.markouts = []; this.icLog = []; }
 };
 function mid() { return S.mkt.bid && S.mkt.ask ? (S.mkt.bid + S.mkt.ask) / 2 : S.mkt.last; }
 function onBook(bids, asks, t, rest = false) {
   S.book = { bids, asks, t }; S.mkt.bid = bids[0]?.[0]; S.mkt.ask = asks[0]?.[0]; S.mkt.tBook = Date.now(); S.mkt.restFallback = rest;
   if (!S.mkt.src) S.mkt.src = 'Hyperliquid xyz';
   trackWalls();
+  const now = Date.now(), D = OF.snaps || (OF.snaps = []); if (!D.length || now - D[D.length - 1].t >= 1000) { D.push({ t: now, mid: (bids[0]?.[0] + asks[0]?.[0]) / 2, b: bids.slice(0, 25), a: asks.slice(0, 25) }); while (D.length && D[0].t < now - 240e3) D.shift(); }
 }
 function onTrade(px, sz, side, t) {
   const prev = S.mkt.last ?? px; S.mkt.last = px; S.mkt.tTrade = Date.now();
@@ -1928,11 +1929,91 @@ function drawPriceChart(id, h = 360) {
   if (m) { x.fillStyle = '#d6dde6'; x.fillRect(w - R, Y(m) - 7, R, 14); x.fillStyle = '#000'; x.fillText(fp(m), w - R + 4, Y(m) + 3); }
   if (S.paper?.ledger.avgEntry()) { const a = S.paper.ledger.avgEntry(); x.strokeStyle = '#a78bfa'; x.beginPath(); x.moveTo(L, Y(a)); x.lineTo(w - R, Y(a)); x.stroke(); x.fillStyle = '#a78bfa'; x.fillText('AVG ENTRY', L + 60, Y(a) - 3); }
 }
-function drawDepth(id, h = 300) {
-  const g = cv(id, h); if (!g) return; const { x, w } = g; const b = S.book.bids.slice(0, 20), a = S.book.asks.slice(0, 20); if (!b.length) return;
-  const mx = Math.max(...b.map(v => v[1]), ...a.map(v => v[1])); const rows = [...a].reverse().concat(b); const rh = (h - 4) / rows.length; const walls = new Set([...OF.walls.keys()]);
-  rows.forEach((r, i) => { const isAsk = i < a.length; const bw = (w - 90) * r[1] / mx; x.fillStyle = isAsk ? '#f0545c' : '#1fc27a'; x.globalAlpha = 0.25 + 0.75 * r[1] / mx; x.fillRect(90, i * rh + 2, bw, rh - 1); x.globalAlpha = 1;
-    x.fillStyle = walls.has(r[0]) ? '#f0a500' : '#7d8a99'; x.fillText(fp(r[0]), 2, i * rh + rh / 2 + 5); x.fillStyle = '#d6dde6'; if (rh > 9) x.fillText(fmt(r[1], 3), 94 + bw, i * rh + rh / 2 + 5); });
+/* ===== Order-book depth: heatmap · ladder · cumulative curve ===== */
+const DC = { bid: '#1fc27a', ask: '#f0545c', wall: '#f0a500', grid: '#4aa3ff', mu: '#7d8a99', tx: '#d6dde6', ln: '#1f2a37' };
+const rgba = (hex, a) => { const n = parseInt(hex.slice(1), 16); return `rgba(${n >> 16 & 255},${n >> 8 & 255},${n & 255},${a})`; };
+const kfmt = v => v >= 1e6 ? (v / 1e6).toFixed(2) + 'M' : v >= 1e3 ? (v / 1e3).toFixed(1) + 'K' : v.toFixed(0);
+function depthStats() {
+  const b = S.book.bids, a = S.book.asks; if (!b.length || !a.length) return null; const m = (b[0][0] + a[0][0]) / 2;
+  const dep = (side, n) => Q.sum(side.slice(0, n).map(x => x[0] * x[1])); const wid = n => Math.max(a[Math.min(n, a.length) - 1][0] - m, m - b[Math.min(n, b.length) - 1][0]) / m * 1e4;
+  const bd = Q.sum(b.slice(0, 20).map(x => x[0] * x[1])), ad = Q.sum(a.slice(0, 20).map(x => x[0] * x[1]));
+  return { m, spread: a[0][0] - b[0][0], sbp: (a[0][0] - b[0][0]) / m * 1e4, bd, ad, imb: (bd - ad) / (bd + ad || 1), d10: [dep(b, 5), dep(a, 5)], d25: [dep(b, 10), dep(a, 10)], d50: [dep(b, 20), dep(a, 20)], w5: wid(5), w10: wid(10), w20: wid(20), walls: OF.walls.size };
+}
+function depthHeader() {
+  const d = depthStats(); if (!d) return '<div class="note">waiting for the order book…</div>';
+  const bp = (d.imb + 1) / 2 * 100; const lean = d.imb > 0.15 ? `<span class="up">BID-HEAVY ${pct(d.imb, 0)}</span>` : d.imb < -0.15 ? `<span class="dn">ASK-HEAVY ${pct(-d.imb, 0)}</span>` : '<span class="mu">BALANCED</span>';
+  const pair = (l, v) => `<div class="kpi"><span>${l}</span><b style="font-size:13px;white-space:nowrap"><span class="up">$${kfmt(v[0])}</span><span class="mu"> · </span><span class="dn">$${kfmt(v[1])}</span></b></div>`;
+  return `<div class="kpis">${kpi('Mid', fp(d.m))}${kpi('Spread', `${fp(d.spread)} · ${d.sbp.toFixed(2)}bp`)}${pair(`Top 5 levels (±${d.w5.toFixed(1)}bp)`, d.d10)}${pair(`Top 10 (±${d.w10.toFixed(1)}bp)`, d.d25)}${pair(`Top 20 (±${d.w20.toFixed(1)}bp)`, d.d50)}${kpi('Walls tracked', `<span class="ac">${d.walls}</span>`)}</div>
+   <div style="margin:8px 0 2px;display:flex;justify-content:space-between;font:600 10.5px var(--mono)"><span class="up">BIDS $${kfmt(d.bd)}</span><span>top-20 imbalance · ${lean}</span><span class="dn">ASKS $${kfmt(d.ad)}</span></div>
+   <div style="height:10px;border-radius:5px;overflow:hidden;display:flex;background:#0b0f14;border:1px solid var(--ln)"><i style="width:${bp}%;background:linear-gradient(90deg,#0d5c3a,${DC.bid})"></i><i style="width:${100 - bp}%;background:linear-gradient(90deg,${DC.ask},#6b1d24)"></i></div>`;
+}
+function drawDepth(id, h) { // ladder
+  const g = cv(id, h); if (!g) return; const { x, w } = g; const N = 14; const b = S.book.bids.slice(0, N), a = S.book.asks.slice(0, N); if (!b.length || !a.length) return;
+  const walls = OF.walls; const tick = S.spec.tick || 0.01; const orders = (S.paper && S.cfg.mode === 'paper' ? S.paper.strat.workingOrders() : []);
+  const sq = v => Math.sqrt(v); const mx = sq(Math.max(...b.map(v => v[1]), ...a.map(v => v[1])));
+  const head = 18, rows = a.length + b.length + 1, rh = Math.max(12, (h - head - 4) / rows), cw = 86, cx = w / 2, half = cx - cw / 2 - 4;
+  x.font = '600 9.5px ui-monospace,Menlo,monospace'; x.fillStyle = DC.mu; x.textAlign = 'right'; x.fillText('BID SIZE · CUM $', cx - cw / 2 - 6, 11); x.textAlign = 'center'; x.fillText('PRICE', cx, 11); x.textAlign = 'left'; x.fillText('ASK SIZE · CUM $', cx + cw / 2 + 6, 11);
+  let cumA = 0; const aRows = a.map(r => (cumA += r[0] * r[1], [...r, cumA])).reverse(); let cumB = 0; const bRows = b.map(r => (cumB += r[0] * r[1], [...r, cumB]));
+  const row = (r, i, side) => {
+    const y = head + i * rh, isWall = walls.has(r[0]), col = side === 'ask' ? DC.ask : DC.bid, len = half * sq(r[1]) / mx;
+    if (i % 2) { x.fillStyle = 'rgba(255,255,255,0.018)'; x.fillRect(0, y, w, rh); }
+    const gr = side === 'ask' ? x.createLinearGradient(cx + cw / 2, 0, cx + cw / 2 + len, 0) : x.createLinearGradient(cx - cw / 2, 0, cx - cw / 2 - len, 0);
+    gr.addColorStop(0, rgba(isWall ? DC.wall : col, 0.85)); gr.addColorStop(1, rgba(isWall ? DC.wall : col, 0.25)); x.fillStyle = gr;
+    if (side === 'ask') x.fillRect(cx + cw / 2 + 2, y + 2, len, rh - 4); else x.fillRect(cx - cw / 2 - 2 - len, y + 2, len, rh - 4);
+    if (isWall) { x.strokeStyle = DC.wall; x.lineWidth = 1.2; x.strokeRect(2, y + 1, w - 4, rh - 2); x.lineWidth = 1; }
+    x.fillStyle = isWall ? 'rgba(240,165,0,0.14)' : side === 'ask' ? 'rgba(240,84,92,0.08)' : 'rgba(31,194,122,0.08)'; x.fillRect(cx - cw / 2, y + 1, cw, rh - 2);
+    x.font = `${i === (side === 'ask' ? aRows.length - 1 : 0) ? '700' : '500'} 11px ui-monospace,Menlo,monospace`; x.textAlign = 'center'; x.fillStyle = isWall ? DC.wall : col; x.fillText(fp(r[0]), cx, y + rh / 2 + 4);
+    x.font = '10px ui-monospace,Menlo,monospace'; x.fillStyle = DC.tx;
+    if (side === 'ask') { x.textAlign = 'left'; x.fillText(fmt(r[1], r[1] >= 100 ? 0 : 2), cx + cw / 2 + 6, y + rh / 2 + 4); x.textAlign = 'right'; x.fillStyle = DC.mu; x.fillText('$' + kfmt(r[2]), w - 6, y + rh / 2 + 4); }
+    else { x.textAlign = 'right'; x.fillText(fmt(r[1], r[1] >= 100 ? 0 : 2), cx - cw / 2 - 6, y + rh / 2 + 4); x.textAlign = 'left'; x.fillStyle = DC.mu; x.fillText('$' + kfmt(r[2]), 6, y + rh / 2 + 4); }
+    if (isWall) { x.font = '700 9px ui-monospace,Menlo,monospace'; x.fillStyle = DC.wall; x.textAlign = side === 'ask' ? 'right' : 'left'; x.fillText('WALL', side === 'ask' ? w - 52 : 52, y + rh / 2 + 4); }
+    const o = orders.find(o => Math.abs(o.price - r[0]) < tick / 2 + 1e-9); if (o) { x.fillStyle = DC.grid; x.beginPath(); const px = side === 'ask' ? cx + cw / 2 - 6 : cx - cw / 2 + 6; x.arc(px, y + rh / 2, 3.5, 0, 7); x.fill(); }
+  };
+  aRows.forEach((r, i) => row(r, i, 'ask'));
+  const ys = head + aRows.length * rh; const d = depthStats();
+  x.fillStyle = '#0b0f14'; x.fillRect(0, ys, w, rh); x.strokeStyle = DC.ln; x.beginPath(); x.moveTo(0, ys); x.lineTo(w, ys); x.moveTo(0, ys + rh); x.lineTo(w, ys + rh); x.stroke();
+  x.font = '600 10px ui-monospace,Menlo,monospace'; x.textAlign = 'center'; x.fillStyle = DC.tx; x.fillText(`MID ${fp(d.m)} · SPREAD ${d.sbp.toFixed(2)}bp`, cx, ys + rh / 2 + 4);
+  bRows.forEach((r, i) => row(r, aRows.length + 1 + i, 'bid')); x.textAlign = 'left';
+}
+function drawCumDepth(id, h) {
+  const g = cv(id, h); if (!g) return; const { x, w } = g; const b = S.book.bids.slice(0, 25), a = S.book.asks.slice(0, 25); if (!b.length || !a.length) return; const d = depthStats();
+  let cb = 0; const B = b.map(r => [r[0], (cb += r[0] * r[1])]); let ca = 0; const A = a.map(r => [r[0], (ca += r[0] * r[1])]);
+  const lo = B[B.length - 1][0], hi = A[A.length - 1][0], ym = Math.max(cb, ca) * 1.08; const L = 46, R = 8, T = 10, Bt = 20;
+  const X = p => L + (w - L - R) * (p - lo) / (hi - lo || 1), Y = v => T + (h - T - Bt) * (1 - v / ym);
+  x.strokeStyle = DC.ln; x.fillStyle = DC.mu; x.font = '9.5px ui-monospace,Menlo,monospace';
+  for (let i = 0; i <= 3; i++) { const v = ym * i / 3; x.beginPath(); x.moveTo(L, Y(v)); x.lineTo(w - R, Y(v)); x.stroke(); x.fillText('$' + kfmt(v), 2, Y(v) + 3); }
+  const wr = Math.max(hi - d.m, d.m - lo) / d.m; const marks = [0.0001, 0.0002, 0.0005, 0.001, 0.0025, 0.005, 0.01].filter(p => p < wr * 0.95).slice(-3);
+  for (const p of marks) for (const sgn2 of [-1, 1]) { const px = d.m * (1 + sgn2 * p); if (px < lo || px > hi) continue; x.setLineDash([2, 3]); x.strokeStyle = 'rgba(125,138,153,.45)'; x.beginPath(); x.moveTo(X(px), T); x.lineTo(X(px), h - Bt); x.stroke(); x.setLineDash([]); x.fillStyle = DC.mu; x.fillText((sgn2 > 0 ? '+' : '−') + (p * 1e4).toFixed(0) + 'bp', X(px) - 12, h - 6); }
+  const area = (pts, col, dir) => { const gr = x.createLinearGradient(0, T, 0, h - Bt); gr.addColorStop(0, rgba(col, 0.55)); gr.addColorStop(1, rgba(col, 0.05));
+    x.beginPath(); x.moveTo(X(dir < 0 ? pts[0][0] : pts[0][0]), Y(0)); let prevY = Y(0); for (const [p, v] of pts) { x.lineTo(X(p), prevY); x.lineTo(X(p), Y(v)); prevY = Y(v); } x.lineTo(X(pts[pts.length - 1][0]), Y(0)); x.closePath(); x.fillStyle = gr; x.fill();
+    x.beginPath(); prevY = Y(0); x.moveTo(X(pts[0][0]), Y(0)); for (const [p, v] of pts) { x.lineTo(X(p), prevY); x.lineTo(X(p), Y(v)); prevY = Y(v); } x.strokeStyle = col; x.lineWidth = 1.6; x.stroke(); x.lineWidth = 1; };
+  area(B, DC.bid, -1); area(A, DC.ask, 1);
+  x.strokeStyle = DC.tx; x.setLineDash([4, 3]); x.beginPath(); x.moveTo(X(d.m), T); x.lineTo(X(d.m), h - Bt); x.stroke(); x.setLineDash([]);
+  for (const [p, wl] of OF.walls) { if (p < lo || p > hi) continue; const v = (wl.side === 'bid' ? B : A).find(r => r[0] === p)?.[1]; if (v == null) continue; x.fillStyle = DC.wall; x.beginPath(); x.moveTo(X(p), Y(v) - 6); x.lineTo(X(p) + 5, Y(v)); x.lineTo(X(p), Y(v) + 6); x.lineTo(X(p) - 5, Y(v)); x.closePath(); x.fill(); }
+  x.fillStyle = DC.bid; x.fillText('cum. bids $' + kfmt(cb), L + 4, T + 10); x.fillStyle = DC.ask; x.textAlign = 'right'; x.fillText('cum. asks $' + kfmt(ca), w - R - 4, T + 10); x.textAlign = 'left';
+}
+function drawHeat(id, h) {
+  const g = cv(id, h); if (!g) return; const { x, w } = g; const D = OF.snaps || []; if (D.length < 3) { x.fillStyle = DC.mu; x.font = '11px ui-monospace,Menlo,monospace'; x.fillText('building liquidity history… (1 snapshot / second)', 10, 20); return; }
+  const last = D[D.length - 1]; const span = Math.max(...last.b.slice(0, 20).map(r => last.mid - r[0]), ...last.a.slice(0, 20).map(r => r[0] - last.mid)) || last.mid * 0.002;
+  const mids = D.map(s => s.mid); const pLo = Math.min(last.mid - span, Math.min(...mids) - span * 0.15), pHi = Math.max(last.mid + span, Math.max(...mids) + span * 0.15), t0 = D[0].t, t1 = last.t + 1000; const L = 4, R = 58, T = 6, B = 16, pw = w - L - R, ph = h - T - B;
+  const X = t => L + pw * (t - t0) / (t1 - t0), Y = p => T + ph * (1 - (p - pLo) / (pHi - pLo)); const tick = S.spec.tick || 0.01, rowH = Math.max(1.5, ph * tick / (pHi - pLo));
+  let mx = 0; for (const s of D) for (const r of [...s.b, ...s.a]) mx = Math.max(mx, r[1]); const lm = Math.log1p(mx);
+  x.fillStyle = '#05080c'; x.fillRect(L, T, pw, ph);
+  for (let i = 0; i < D.length; i++) { const s = D[i], xa = X(s.t), xb = i + 1 < D.length ? X(D[i + 1].t) : X(t1), cw = Math.max(1, xb - xa + 0.5);
+    for (const [side, arr] of [['bid', s.b], ['ask', s.a]]) for (const [p, sz] of arr) { if (p < pLo || p > pHi) continue; const k = Math.log1p(sz) / lm; if (k < 0.18) continue;
+      x.fillStyle = k > 0.82 ? rgba(DC.wall, Math.min(1, k)) : rgba(side === 'bid' ? DC.bid : DC.ask, 0.12 + 0.8 * k * k); x.fillRect(xa, Y(p) - rowH / 2, cw, rowH); } }
+  x.strokeStyle = '#ffffff'; x.lineWidth = 1.4; x.beginPath(); D.forEach((s, i) => i ? x.lineTo(X(s.t), Y(s.mid)) : x.moveTo(X(s.t), Y(s.mid))); x.stroke(); x.lineWidth = 1;
+  const trs = S.trades.filter(t => t.t >= t0 && t.px >= pLo && t.px <= pHi); const smx = Math.max(...trs.map(t => t.sz), 1e-9);
+  for (const t of trs) { x.fillStyle = t.side > 0 ? 'rgba(31,194,122,0.75)' : 'rgba(240,84,92,0.75)'; x.beginPath(); x.arc(X(t.t), Y(t.px), 1.5 + 6 * Math.sqrt(t.sz / smx), 0, 7); x.fill(); }
+  x.fillStyle = DC.mu; x.font = '9.5px ui-monospace,Menlo,monospace'; for (let i = 0; i <= 4; i++) { const p = pLo + (pHi - pLo) * i / 4; x.fillText(fp(p), w - R + 4, Y(p) + 3); }
+  x.fillStyle = '#d6dde6'; x.fillRect(w - R, Y(last.mid) - 7, R, 14); x.fillStyle = '#000'; x.fillText(fp(last.mid), w - R + 4, Y(last.mid) + 3);
+  x.fillStyle = DC.mu; x.fillText(`−${Math.round((t1 - t0) / 1000)}s`, L + 2, h - 4); x.textAlign = 'right'; x.fillText('now', w - R - 2, h - 4); x.textAlign = 'left';
+}
+function depthPanel() {
+  return panel('Order book depth', depthHeader() + `<div class="cols" style="grid-template-columns:minmax(0,1.25fr) minmax(0,1fr);margin-top:8px">
+    <div><h4>Liquidity heatmap — resting orders over time · trades as bubbles</h4><canvas id="cvHeat"></canvas><div class="mu" style="font-size:10.5px;margin-top:3px"><span class="up">■</span> bids <span class="dn">■</span> asks <span class="ac">■</span> walls (largest resting size) · white = mid · bubbles = trades (size-scaled, green buy / red sell)</div></div>
+    <div><h4>Depth ladder — top 14 levels</h4><canvas id="cvDepth"></canvas><div class="mu" style="font-size:10.5px;margin-top:3px"><span class="ac">▭ WALL</span> = ≥5× median size · <span class="bl">●</span> your working grid order · bars √-scaled</div></div></div>
+    <h4>Cumulative depth — $ resting within each distance of mid (<span class="ac">◆</span> walls · dashed = mid)</h4><canvas id="cvCum"></canvas>`, `<span class="mu">${S.mkt.restFallback ? 'REST' : 'WS'} · ${ts(S.mkt.tBook)}</span>`);
 }
 function drawLines(id, h, series, opts = {}) {
   const g = cv(id, h); if (!g) return; const { x, w } = g; const all = series.flatMap(s => s.pts); if (!all.length) return;
@@ -2004,7 +2085,7 @@ function R_mkt() {
    <h4>Wall events</h4>${tbl(['Time', 'Price', 'Side', 'Max size', 'Executed', 'Life s', 'Interpretation'], OF.wallEvents.slice(0, 12).map(e => `<tr><td>${ts(e.t)}</td><td>${fp(e.px)}</td><td>${e.side}</td><td>${fmt(e.max, 3)}</td><td>${fmt(e.traded, 3)}</td><td>${e.life.toFixed(0)}</td><td style="text-align:left">${e.kind}</td></tr>`))}
    <h4>Large prints (≥ ${usd(of.bigThr, 0)})</h4>${tbl(['Time', 'Side', 'Price', 'Size', 'Notional'], of.large.map(t => `<tr><td>${ts(t.t)}</td><td class="${t.side > 0 ? 'up' : 'dn'}">${t.side > 0 ? 'BUY' : 'SELL'}</td><td>${fp(t.px)}</td><td>${fmt(t.sz, 4)}</td><td>${usd(t.sz * t.px, 0)}</td></tr>`))}`;
   return `<div class="cols">${panel('Market overview — ' + S.sym, ov)}${panel('Major-liquidity scanner', sc, `<span class="mu">US stocks & ETFs on Hyperliquid xyz · ${ts(S.scanT)}</span>`)}</div>
-  <div class="cols">${panel('Order book depth (walls in amber)', '<canvas id="cvDepth"></canvas>')}${panel('Order flow intelligence', flow)}</div>`;
+  ${depthPanel()}${panel('Order flow intelligence', flow)}`;
 }
 function R_fc() {
   const m = mid(), c = S.cfg;
@@ -2183,7 +2264,7 @@ function renderActive(force = true) {
   const sy = window.scrollY; let html; try { html = RENDER[ACTIVE](); } catch (e) { html = `<div class="note e">Render error: ${esc(e.message)}</div>`; console.error(e); }
   main.innerHTML = `<div class="tab on">${html}</div>`; for (const [id, v] of Object.entries(keep)) { const el = $(id); if (el) el.value = v; } window.scrollTo(0, sy);
   if ($('cvPrice')) drawPriceChart('cvPrice', ACTIVE === 'cmd' ? 380 : 320);
-  if ($('cvDepth')) drawDepth('cvDepth', 320);
+  if ($('cvDepth')) drawDepth('cvDepth', 430); if ($('cvHeat')) drawHeat('cvHeat', 430); if ($('cvCum')) drawCumDepth('cvCum', 190);
   if ($('log')) renderLogs();
   if ($('cvPay') && HEDGE) { const H = HEDGE; const ser = [{ name: 'Unhedged', col: '#7d8a99', dash: [4, 3], pts: H.best.curve.map(p => [p.S, p.unhedged]) }, { name: '★ ' + H.best.name.split(' · ')[0], col: '#f0a500', w: 2.2, pts: H.best.curve.map(p => [p.S, p.pnl]) }];
     H.alternatives.forEach((a, i) => ser.push({ name: a.name.split(' · ')[0], col: ['#4aa3ff', '#a78bfa', '#1fc27a'][i], pts: a.curve.map(p => [p.S, p.pnl]) }));
