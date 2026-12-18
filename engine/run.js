@@ -135,7 +135,7 @@ async function one(t, ctxSpy, now, uw) {
     bars5c = b5.map(b => [b.t, r4(b.open), r4(b.high), r4(b.low), r4(b.close), b.volume]);
   } catch (e) { err = "intraday: " + e.message; }
   const now2 = Date.now();
-  const chainOut = chain.legs.filter(o => o.exp > now2 && Math.abs(o.K / S - 1) <= 0.2 && (o.bid > 0 || o.ask > 0)).map(o => [o.cp, o.K, o.expIso, o.bid, o.ask, r4(o.iv), o.oi, o.vol]);
+  const chainOut = chain.legs.filter(o => o.exp > now2 && Math.abs(o.K / S - 1) <= 0.2 && (o.bid > 0 || o.ask > 0 || o.mid > 0)).map(o => [o.cp, o.K, o.expIso, o.bid, o.ask, r4(o.iv), o.oi, o.vol]);
   // expiries: net dealer $Γ per 1% move, biggest OI strike, ATM IV, 1-σ expected range (portal 'Expiries' table)
   const expTab = [...new Set(chain.legs.map(o => o.expIso))].sort().slice(0, 8).map(e => { const xs = chain.legs.filter(o => o.expIso === e); const T = Math.max((xs[0].exp - now) / 365 / 864e5, 1 / 365);
     let net = 0; const byK = new Map(); for (const o of xs) { net += (o.cp === "C" ? 1 : -1) * bsGamma(S, o.K, T, o.iv) * (o.oi || 0) * 100 * S * S * 0.01; const k = byK.get(o.K) || { K: o.K, c: 0, p: 0 }; if (o.cp === "C") k.c += o.oi || 0; else k.p += o.oi || 0; byK.set(o.K, k); }
