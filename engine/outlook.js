@@ -22,35 +22,53 @@ async function loadDaily(tickers, yahoo, today) {
 }
 
 /* features: volatility-normalised so one pooled model works across all tickers */
-const FEATS = ["r1z", "gapz", "intraz", "clv", "rngN", "volR", "r5z", "r20z", "ma20z", "spyR1z", "relz", "dow"];
+const FEATS = ["r1z", "gapz", "intraz", "clv", "rngN", "volR", "r5z", "r20z", "ma20z", "spyR1z", "relz", "dow", "absR1z", "sd5r", "rng5N", "hiGapz", "loGapz", "hi20z", "lo20z", "absGapz"];
 function featAt(o, h, l, c, v, prev, i0, spyR1, dowN) { // prev = completed daily bars before this day (oldest→newest)
   const n = prev.length; if (n < 21) return null;
   const pc = prev[n - 1].close; const rets = []; for (let k = n - 20; k < n; k++) rets.push(Math.log(prev[k].close / prev[k - 1].close));
-  const sd = Math.sqrt(Q.mean(rets.map(r => r * r))) || 0.02;
-  const atr = Q.mean(prev.slice(-20).map((b, k, a) => (b.high - b.low) / (k ? a[k - 1].close : b.open))) || sd;
+  const sd = Math.sqrt(Q.mean(rets.map(r => r * r))) || 0.02, sd5 = Math.sqrt(Q.mean(rets.slice(-5).map(r => r * r))) || sd;
+  const rngP = prev.slice(-20).map((b, k, a) => (b.high - b.low) / (k ? a[k - 1].close : b.open)); const atr = Q.mean(rngP) || sd;
   const vAvg = Q.mean(prev.slice(-20).map(b => b.volume)) || 1; const ma20 = Q.mean(prev.slice(-20).map(b => b.close));
-  const r1 = Math.log(c / pc);
-  return { x: [r1 / sd, Math.log(o / pc) / sd, Math.log(c / o) / sd, h > l ? (c - l) / (h - l) : 0.5, ((h - l) / pc) / atr, v / vAvg,
+  const hi20 = Math.max(h, ...prev.slice(-20).map(b => b.high)), lo20 = Math.min(l, ...prev.slice(-20).map(b => b.low));
+  const r1 = Math.log(c / pc), gap = Math.log(o / pc);
+  return { x: [r1 / sd, gap / sd, Math.log(c / o) / sd, h > l ? (c - l) / (h - l) : 0.5, ((h - l) / pc) / atr, v / vAvg,
     Math.log(c / prev[n - 5].close) / (sd * Math.sqrt(5)), Math.log(c / prev[n - 20].close) / (sd * Math.sqrt(20)), Math.log(c / ma20) / sd,
-    spyR1 != null ? spyR1 / sd : NaN, spyR1 != null ? (r1 - spyR1) / sd : NaN, dowN], sd };
+    spyR1 != null ? spyR1 / sd : NaN, spyR1 != null ? (r1 - spyR1) / sd : NaN, dowN,
+    Math.abs(r1) / sd, sd5 / sd, Q.mean(rngP.slice(-5)) / atr, Math.log(h / c) / sd, Math.log(c / l) / sd, Math.log(hi20 / c) / sd, Math.log(c / lo20) / sd, Math.abs(gap) / sd], sd };
+}
+/* pooled daily models (all tickers, volatility-normalised), walk-forward tested on the last 20% of dates:
+   dir = next close > today's close · hi = next high > today's high · lo = next low < today's low · big = |next return| > 20-day σ */
+const TARGETS = { dir: "Next close higher", hi: "Breaks today's high", lo: "Breaks today's low", big: "Moves more than 1σ" };
+function evalBuckets(p, y, base) { // calibration: how often it actually happened when the model was most / least sure
+  const ix = p.map((v, i) => i).sort((a, b) => p[a] - p[b]); const n = ix.length, q = Math.max(1, Math.floor(n * 0.2));
+  const rate = arr => arr.length ? Q.mean(arr.map(i => y[i])) : null, pm = arr => arr.length ? Q.mean(arr.map(i => p[i])) : null;
+  const top = ix.slice(-q), bot = ix.slice(0, q), t10 = ix.slice(-Math.max(1, Math.floor(n * 0.1)));
+  const conf = ix.slice().sort((a, b) => Math.abs(p[b] - 0.5) - Math.abs(p[a] - 0.5)).slice(0, q); // most decisive 20% (direction)
+  const quint = []; for (let k = 0; k < 5; k++) { const g = ix.slice(Math.floor(n * k / 5), Math.floor(n * (k + 1) / 5)); quint.push([r4(pm(g)), r4(rate(g))]); }
+  return { top20: r4(rate(top)), top20p: r4(pm(top)), top10: r4(rate(t10)), bot20: r4(rate(bot)), bot20p: r4(pm(bot)), conf20Hit: r4(Q.mean(conf.map(i => ((p[i] > 0.5) === !!y[i]) ? 1 : 0))), quint };
 }
 function trainDaily(tickers, today) {
   const spy = DAILY.data.get("SPY") || []; const spyR = new Map(); spy.forEach((b, k) => { if (k) spyR.set(b.day, Math.log(b.close / spy[k - 1].close)); });
   const S = [];
   for (const t of tickers) { const B = (DAILY.data.get(t) || []).filter(b => b.day < today); if (B.length < 60) continue;
-    for (let i = 21; i < B.length - 1; i++) { const b = B[i]; const f = featAt(b.open, b.high, b.low, b.close, b.volume, B.slice(0, i), i, spyR.get(b.day) ?? null, new Date(b.day + "T12:00:00Z").getUTCDay());
-      if (!f) continue; S.push({ day: b.day, x: f.x, y: B[i + 1].close > b.close ? 1 : 0 }); } }
+    for (let i = 21; i < B.length - 1; i++) { const b = B[i], nx = B[i + 1]; const f = featAt(b.open, b.high, b.low, b.close, b.volume, B.slice(0, i), i, spyR.get(b.day) ?? null, new Date(b.day + "T12:00:00Z").getUTCDay());
+      if (!f) continue; S.push({ day: b.day, x: f.x, y: { dir: nx.close > b.close ? 1 : 0, hi: nx.high > b.high ? 1 : 0, lo: nx.low < b.low ? 1 : 0, big: Math.abs(Math.log(nx.close / b.close)) > f.sd ? 1 : 0 } }); } }
   if (S.length < 2000) return { error: "not enough daily history (" + S.length + " samples)" };
   S.sort((a, b) => a.day < b.day ? -1 : 1); const cut = S[Math.floor(S.length * 0.8)].day;
   const tr = S.filter(s => s.day < cut), te = S.filter(s => s.day >= cut);
-  const opt = { loss: "logistic", nTrees: 60, depth: 3, lr: 0.05, minLeaf: 200, subsample: 0.7, nBins: 16, seed: 9 };
-  const m1 = Q.gbmFit(tr.map(s => s.x), tr.map(s => s.y), opt);
-  const p = te.map(s => m1.predict(s.x)), y = te.map(s => s.y); const base = Q.mean(tr.map(s => s.y));
-  const brier = Q.mean(p.map((v, k) => (v - y[k]) ** 2)), brier0 = Q.mean(y.map(v => (base - v) ** 2));
-  const hit = Q.mean(p.map((v, k) => ((v > 0.5) === !!y[k]) ? 1 : 0));
-  const model = Q.gbmFit(S.map(s => s.x), S.map(s => s.y), opt); // refit on everything for live predictions
-  const imp = FEATS.map((f, j) => [f, r4(model.importance[j])]).sort((a, b) => b[1] - a[1]);
-  return { model, n: S.length, nTest: te.length, testFrom: cut, auc: r4(Q.auc(p, y)), skill: r4(1 - brier / brier0), hit: r4(hit), base: r4(Q.mean(y)), importance: imp.slice(0, 6) };
+  const opt = { loss: "logistic", nTrees: 70, depth: 3, lr: 0.06, minLeaf: 200, subsample: 0.7, nBins: 16, seed: 9 };
+  const models = {}, info = {};
+  for (const k of Object.keys(TARGETS)) {
+    const m1 = Q.gbmFit(tr.map(s => s.x), tr.map(s => s.y[k]), opt);
+    const p = te.map(s => m1.predict(s.x)), y = te.map(s => s.y[k]); const base = Q.mean(tr.map(s => s.y[k]));
+    const brier = Q.mean(p.map((v, j) => (v - y[j]) ** 2)), brier0 = Q.mean(y.map(v => (base - v) ** 2));
+    const model = Q.gbmFit(S.map(s => s.x), S.map(s => s.y[k]), opt);
+    models[k] = model;
+    info[k] = { name: TARGETS[k], auc: r4(Q.auc(p, y)), skill: r4(1 - brier / brier0), base: r4(Q.mean(y)), hit: r4(Q.mean(p.map((v, j) => ((v > 0.5) === !!y[j]) ? 1 : 0))), ...evalBuckets(p, y, base),
+      importance: FEATS.map((f, j) => [f, r4(model.importance[j])]).sort((a, b) => b[1] - a[1]).slice(0, 5) };
+  }
+  const d = info.dir; // top-level fields = direction model (backwards compatible with the page)
+  return { models, model: models.dir, n: S.length, nTest: te.length, testFrom: cut, auc: d.auc, skill: d.skill, hit: d.hit, base: d.base, importance: d.importance, conf20Hit: d.conf20Hit, range: { hi: info.hi, lo: info.lo, big: info.big }, dirInfo: d };
 }
 
 /* ---------------- per-ticker outlook ---------------- */
@@ -108,7 +126,7 @@ function build(out, ctx) {
   const levels = [["Put wall", m.putWall], ["Call wall", m.callWall], ["Gamma flip", m.flip], ["Today high (PDH tmrw)", fl.hod], ["Today low (PDL tmrw)", fl.lod], ["VWAP", fl.vwap], ["Prev close", fl.pdc],
     m.above && ["Next " + (m.above.kind === "CREST" ? "resistance" : "magnet") + " above", m.above.peak], m.below && ["Next " + (m.below.kind === "CREST" ? "support" : "magnet") + " below", m.below.peak]].filter(x => x && fin(x[1])).map(([n, v]) => [n, r4(v)]);
   return { t: out.symbol, spot: r4(S), dayChg: r4(dayRet != null ? dayRet * 100 : null), label, score, conf, agree, nDrivers: D.length, drivers: D.sort((a, b) => Math.abs(b.v * b.w) - Math.abs(a.v * a.w)),
-    em, histMedAbs: ar.length ? r4(Q.quantileSorted([...ar].sort((a, b) => a - b), 0.5)) : null, pUp: ml != null ? r4(ml) : null, gex: g ?? null, terrain: m.terrain || null, loc: m.loc || null,
+    odds: ctx.rng?.[out.symbol] || null, sd20: lr.length >= 10 ? r4(Math.sqrt(Q.mean(lr.map(r => r * r))) * 100) : null, dayHi: r4(fl.hod), dayLo: r4(fl.lod), em, histMedAbs: ar.length ? r4(Q.quantileSorted([...ar].sort((a, b) => a - b), 0.5)) : null, pUp: ml != null ? r4(ml) : null, gex: g ?? null, terrain: m.terrain || null, loc: m.loc || null,
     rvolDay: fl.stack ?? null, levels, patterns: late.slice(-4).map(e => ({ name: e.name, bias: e.bias, mins: e.mins, s: r4(e.strength) })) };
 }
 
@@ -118,16 +136,16 @@ async function run({ outs, tickers, yahoo, np, OUT, HIST }) {
   let froze = false;
   try { await loadDaily(tickers, yahoo, today); } catch { }
   if (!DAILY.model) { try { DAILY.model = trainDaily(tickers, today); } catch (e) { DAILY.model = { error: e.message }; } }
-  const mi = DAILY.model; const mlInfo = mi && !mi.error ? { n: mi.n, nTest: mi.nTest, testFrom: mi.testFrom, auc: mi.auc, skill: mi.skill, hit: mi.hit, base: mi.base, importance: mi.importance } : { error: mi?.error || "no model" };
+  const mi = DAILY.model; const mlInfo = mi && !mi.error ? { n: mi.n, nTest: mi.nTest, testFrom: mi.testFrom, auc: mi.auc, skill: mi.skill, hit: mi.hit, base: mi.base, importance: mi.importance, conf20Hit: mi.conf20Hit, dir: mi.dirInfo, range: mi.range } : { error: mi?.error || "no model" };
   // live: only once the session has run long enough to say something (≥ 11:00 ET)
   if (np.trading && np.mins >= 660) {
     const spyOut = outs.get("SPY"); const spyRet = spyOut?.flow?.pdc ? spyOut.spot / spyOut.flow.pdc - 1 : null;
     const spyD = DAILY.data.get("SPY") || []; const spyPrev = spyD.filter(b => b.day < today); const spyR1 = spyRet != null ? Math.log(1 + spyRet) : null;
-    const ml = {};
+    const ml = {}, rng = {};
     if (mi?.model) for (const [t, o] of outs) { const B = (DAILY.data.get(t) || []).filter(b => b.day < today), fl = o.flow || {};
       if (!fl.open || !fl.hod || B.length < 21) continue; const f = featAt(fl.open, fl.hod, fl.lod, o.spot, (fl.stack || 1) * Q.mean(B.slice(-20).map(b => b.volume)), B, 0, spyR1, new Date(today + "T12:00:00Z").getUTCDay());
-      if (f) ml[t] = mi.model.predict(f.x); }
-    const ctx = { today, spyRet, ml, mlInfo };
+      if (f) { ml[t] = mi.models.dir.predict(f.x); rng[t] = { hi: r4(mi.models.hi.predict(f.x)), lo: r4(mi.models.lo.predict(f.x)), big: r4(mi.models.big.predict(f.x)) }; } }
+    const ctx = { today, spyRet, ml, rng, mlInfo };
     const items = []; for (const t of tickers) { const o = outs.get(t); if (!o) continue; try { const it = build(o, ctx); if (it) items.push(it); } catch (e) { } }
     const live = { at: new Date().toISOString(), forDay: today, nextDay: nextTradingDay(today), final: false, freezeAt: "15:45 ET", ml: mlInfo, items };
     fs.writeFileSync(path.join(OUT, "feed", "outlook.json"), JSON.stringify(live));
@@ -141,15 +159,24 @@ async function run({ outs, tickers, yahoo, np, OUT, HIST }) {
       for (const it of snap.items) { if (it.outcome) continue; const B = DAILY.data.get(it.t); const i0 = B ? B.findIndex(b => b.day === snap.forDay) : -1;
         if (!B || i0 < 0 || !B[i0 + 1] || B[i0 + 1].day === today && np.mins < 965) { all = false; continue; }
         const c0 = B[i0].close, c1 = B[i0 + 1].close, ret = (c1 / c0 - 1) * 100; const dir0 = it.score >= 20 ? 1 : it.score <= -20 ? -1 : 0;
-        it.outcome = { day: B[i0 + 1].day, close0: r4(c0), close1: r4(c1), ret: r4(ret), hit: dir0 ? (Math.sign(ret) === dir0) : null, inRange: it.em ? Math.abs(c1 - c0) <= it.em.sd : null }; changed = true; }
+        it.outcome = { day: B[i0 + 1].day, close0: r4(c0), close1: r4(c1), ret: r4(ret), hit: dir0 ? (Math.sign(ret) === dir0) : null, inRange: it.em ? Math.abs(c1 - c0) <= it.em.sd : null,
+          brokeHi: B[i0 + 1].high > B[i0].high, brokeLo: B[i0 + 1].low < B[i0].low, big: it.sd20 ? Math.abs(ret) > it.sd20 : null }; changed = true; }
       if (all) snap.scored = true; if (changed || all) fs.writeFileSync(fp, JSON.stringify(snap)); }
     const sc = snap.items.filter(i => i.outcome); const dirn = sc.filter(i => i.outcome.hit != null);
     summary.push({ day: snap.forDay, next: snap.nextDay, n: snap.items.length, scored: sc.length, calls: dirn.length, hits: dirn.filter(i => i.outcome.hit).length,
       bull: snap.items.filter(i => i.score >= 20).length, bear: snap.items.filter(i => i.score <= -20).length, inRange: sc.filter(i => i.outcome.inRange).length,
       strongCalls: dirn.filter(i => Math.abs(i.score) >= 45).length, strongHits: dirn.filter(i => Math.abs(i.score) >= 45 && i.outcome.hit).length }); }
+  // confidence buckets (live track record) + live calibration of the range models
+  const bk = { strong: [0, 0], medium: [0, 0], weak: [0, 0] }; const cal = { hi: [], lo: [], big: [] };
+  for (const f of files) { let sn; try { sn = JSON.parse(fs.readFileSync(path.join(dir, f), "utf8")); } catch { continue; }
+    for (const it of sn.items || []) { const o = it.outcome; if (!o) continue;
+      if (o.hit != null) { const a = Math.abs(it.score), b = a >= 45 ? "strong" : a >= 35 ? "medium" : "weak"; bk[b][1]++; if (o.hit) bk[b][0]++; }
+      if (it.odds) { cal.hi.push([it.odds.hi, o.brokeHi ? 1 : 0]); cal.lo.push([it.odds.lo, o.brokeLo ? 1 : 0]); if (o.big != null) cal.big.push([it.odds.big, o.big ? 1 : 0]); } } }
+  const calOut = Object.fromEntries(Object.entries(cal).map(([k, v]) => { if (v.length < 20) return [k, { n: v.length }]; const p = v.map(x => x[0]), y = v.map(x => x[1]);
+    const hiC = v.filter(x => x[0] >= 0.65), loC = v.filter(x => x[0] <= 0.35); return [k, { n: v.length, auc: r4(Q.auc(p, y)), whenHigh: hiC.length ? [hiC.length, r4(Q.mean(hiC.map(x => x[1])))] : null, whenLow: loC.length ? [loC.length, r4(Q.mean(loC.map(x => x[1])))] : null }]; }));
   const tot = summary.reduce((a, s) => ({ calls: a.calls + s.calls, hits: a.hits + s.hits, scored: a.scored + s.scored, inRange: a.inRange + s.inRange, strongCalls: a.strongCalls + s.strongCalls, strongHits: a.strongHits + s.strongHits }), { calls: 0, hits: 0, scored: 0, inRange: 0, strongCalls: 0, strongHits: 0 });
-  fs.writeFileSync(path.join(OUT, "feed", "outlook-stats.json"), JSON.stringify({ at: new Date().toISOString(), total: tot, days: summary.slice(-40).reverse(), ml: mlInfo }));
+  fs.writeFileSync(path.join(OUT, "feed", "outlook-stats.json"), JSON.stringify({ at: new Date().toISOString(), total: tot, buckets: bk, rangeLive: calOut, days: summary.slice(-40).reverse(), ml: mlInfo }));
   if (files.length) fs.copyFileSync(path.join(dir, files[files.length - 1]), path.join(OUT, "feed", "outlook-final.json"));
   return { froze };
 }
-module.exports = { run, build, expectedMove, trainDaily, featAt, DAILY, nextTradingDay };
+module.exports = { TARGETS, run, build, expectedMove, trainDaily, featAt, DAILY, nextTradingDay };
