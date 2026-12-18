@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       once: { description: "Run a single cycle", default: "0" }
-concurrency: { group: mm-engine, cancel-in-progress: false }
+concurrency: { group: mm-engine, cancel-in-progress: true }
 permissions: { contents: write, actions: write }
 jobs:
   run:

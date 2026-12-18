@@ -20,6 +20,7 @@ async function redispatch() { // workflow_dispatch from GITHUB_TOKEN is allowed 
     try { await cycle(); publish(); } catch (e) { console.error("cycle failed", e.message); }
     if (Date.now() - lastHist > 30 * 60e3) { saveHistory(); lastHist = Date.now(); }
     if (process.env.ONCE === "1" || Date.now() - t0 > MAX_MS) break;
+    try { const head = execSync(`git ls-remote https://github.com/${process.env.GITHUB_REPOSITORY}.git refs/heads/main`).toString().split(/\s/)[0]; if (head && process.env.GITHUB_SHA && head !== process.env.GITHUB_SHA && /engine|workflow/.test(execSync(`git fetch -q --depth 2 origin main && git diff --name-only ${process.env.GITHUB_SHA} FETCH_HEAD || true`).toString())) { console.log("newer engine code on main — handing over"); break; } } catch { }
     const gap = rth ? 45e3 : n.trading ? 5 * 60e3 : 15 * 60e3; // RTH ≈ every 1–2 min incl. cycle time; pre/after-hours 5 min; nights 15 min
     await new Promise(r => setTimeout(r, Math.max(5e3, gap - (Date.now() - started))));
   }

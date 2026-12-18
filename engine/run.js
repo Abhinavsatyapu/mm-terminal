@@ -35,6 +35,33 @@ async function yahoo(sym, range, interval) {
 }
 const bsGamma = (S, K, T, iv) => { if (!(S > 0 && K > 0 && T > 0 && iv > 0)) return 0; const d1 = (Math.log(S / K) + (0.04 + iv * iv / 2) * T) / (iv * Math.sqrt(T)); return Math.exp(-d1 * d1 / 2) / Math.sqrt(2 * Math.PI) / (S * iv * Math.sqrt(T)); };
 
+/* Yahoo v7 option chain with Yahoo's normal cookie + crumb session (the flow your OSIT backend uses from GitHub Actions) */
+const YH = { cookie: null, crumb: null, at: 0 };
+async function yahooSession(force = false) {
+  if (!force && YH.crumb && Date.now() - YH.at < 30 * 60e3) return YH;
+  const r1 = await fetch("https://fc.yahoo.com/", { headers: UA, redirect: "manual", signal: AbortSignal.timeout(10000) }).catch(() => null);
+  const sc = r1 && (r1.headers.getSetCookie ? r1.headers.getSetCookie() : [r1.headers.get("set-cookie")]).filter(Boolean).map(c => c.split(";")[0]).join("; ");
+  const r2 = await fetch("https://query2.finance.yahoo.com/v1/test/getcrumb", { headers: { ...UA, Cookie: sc || "" }, signal: AbortSignal.timeout(10000) });
+  const crumb = (await r2.text()).trim(); if (r2.status !== 200 || !crumb || crumb.length > 40 || crumb.includes("<")) throw new Error("Yahoo crumb HTTP " + r2.status);
+  Object.assign(YH, { cookie: sc, crumb, at: Date.now() }); return YH;
+}
+async function yahooOpt(t, date) {
+  for (let i = 0; i < 2; i++) { const s2 = await yahooSession(i > 0);
+    const r = await fetch(`https://query2.finance.yahoo.com/v7/finance/options/${encodeURIComponent(t)}?crumb=${encodeURIComponent(s2.crumb)}${date ? "&date=" + date : ""}`, { headers: { ...UA, Cookie: s2.cookie || "" }, signal: AbortSignal.timeout(12000) });
+    if (r.status === 401 || r.status === 403) continue; if (r.status === 429) { await sleep(1500); continue; } if (!r.ok) throw new Error("Yahoo options HTTP " + r.status);
+    const j = await r.json(); const res = j.optionChain && j.optionChain.result && j.optionChain.result[0]; if (!res) throw new Error("Yahoo: empty chain"); return res; }
+  throw new Error("Yahoo options refused");
+}
+async function yahooChain(t) {
+  const first = await yahooOpt(t); const S = first.quote && (first.quote.regularMarketPrice || first.quote.postMarketPrice); if (!(S > 0)) throw new Error("Yahoo: no price");
+  const now = Date.now(), lim = now + 45 * 864e5; const dates = (first.expirationDates || []).filter(d => d * 1000 + 20 * 36e5 > now && d * 1000 <= lim).slice(0, 4);
+  const blocks = []; for (const d of dates) { try { const res = d === (first.expirationDates || [])[0] && first.options && first.options[0] ? first : await yahooOpt(t, d); if (res.options && res.options[0]) blocks.push([d, res.options[0]]); } catch (e) { if (!blocks.length) throw e; } }
+  const legs = []; for (const [d, b] of blocks) { const expIso = new Date(d * 1000).toISOString().slice(0, 10), exp = Date.parse(expIso + "T21:00:00Z");
+    for (const [cp, rows] of [["C", b.calls || []], ["P", b.puts || []]]) for (const o of rows) { const bid = +o.bid || 0, ask = +o.ask || 0;
+      legs.push({ cp, K: +o.strike, exp, expIso, oi: +o.openInterest || 0, vol: +o.volume || 0, bid, ask, mid: bid > 0 && ask >= bid ? (bid + ask) / 2 : +o.lastPrice || 0, iv: +o.impliedVolatility || null }); } }
+  if (legs.length < 20) throw new Error("Yahoo: chain too small (" + legs.length + ")");
+  return { spot: S, source: `Yahoo options (~15 min delayed) · ${blocks.length} expiries ≤45d`, legs };
+}
 async function cboeChain(t) { // Cboe delayed quotes: full chain incl. greeks, ~15 min delayed, CDN (works from GitHub runners)
   const r = await fetch(`https://cdn.cboe.com/api/global/delayed_quotes/options/${t}.json`, { headers: UA, signal: AbortSignal.timeout(20000) });
   if (!r.ok) throw new Error("Cboe HTTP " + r.status); const j = await r.json(), d = j.data || {}; const S = +d.current_price || +d.close; if (!(S > 0)) throw new Error("Cboe: no price");
@@ -46,16 +73,13 @@ async function cboeChain(t) { // Cboe delayed quotes: full chain incl. greeks, ~
   return { spot: S, source: "Cboe delayed quotes (~15 min) · full chain ≤45d", legs };
 }
 const withTimeout = (p, ms, what) => Promise.race([p, new Promise((_, rj) => setTimeout(() => rj(new Error(what + " timeout " + ms / 1000 + "s")), ms))]);
-async function chainOf(t) {
-  try { return await cboeChain(t); } catch (e0) { console.log(t, "cboe:", e0.message); }
+async function chainOf(t, diag) {
+  try { return await yahooChain(t); } catch (e) { diag.push("yahoo: " + e.message); }
+  try { return await cboeChain(t); } catch (e) { diag.push("cboe: " + e.message); }
   try {
     const b = await withTimeout(keyless.optionsBook(t, 45), 20000, "Nasdaq book");
-    return { spot: b.spot, source: b.source, legs: b.legs.map(l => ({ cp: l.cp, K: l.strike, exp: l.exp, expIso: new Date(l.exp).toISOString().slice(0, 10), oi: l.oi || 0, vol: l.vol || 0, bid: l.bid, ask: l.ask, mid: l.bid > 0 && l.ask >= l.bid ? (l.bid + l.ask) / 2 : l.last, iv: l.iv })) };
-  } catch (e) {
-    const o = await withTimeout(keyless.options(t), 20000, "Yahoo options"); const legs = [];
-    for (const [cp, rows] of [["C", o.calls], ["P", o.puts]]) for (const r of rows || []) legs.push({ cp, K: r.strike, exp: o.expiry, expIso: new Date(o.expiry).toISOString().slice(0, 10), oi: r.oi || 0, vol: r.vol || 0, bid: r.bid, ask: r.ask, mid: r.bid > 0 && r.ask >= r.bid ? (r.bid + r.ask) / 2 : r.last, iv: r.iv });
-    return { spot: o.spot, source: (o.source || "Yahoo") + " · nearest expiry only (Nasdaq book failed: " + e.message + ")", legs };
-  }
+    return { spot: b.spot, source: b.source + (diag.length ? " (" + diag.join("; ") + ")" : ""), legs: b.legs.map(l => ({ cp: l.cp, K: l.strike, exp: l.exp, expIso: new Date(l.exp).toISOString().slice(0, 10), oi: l.oi || 0, vol: l.vol || 0, bid: l.bid, ask: l.ask, mid: l.bid > 0 && l.ask >= l.bid ? (l.bid + l.ask) / 2 : l.last, iv: l.iv })) };
+  } catch (e) { diag.push("nasdaq: " + e.message); throw new Error(diag.join(" | ")); }
 }
 function gexOf(chain, now) { // portal convention: dealers long calls / short puts; norm = net / gross ∈ [−1, 1]
   let call = 0, put = 0; const S = chain.spot;
@@ -77,7 +101,9 @@ const mirror = (bars, open) => bars.map(b => ({ ...b, close: open * open / b.clo
 
 async function one(t, ctxSpy, now, uw) {
   const np = nyParts(now), today = np.day;
-  const chain = await chainOf(t); const S = chain.spot;
+  const diag = []; let chain; try { chain = await chainOf(t, diag); } catch (e) { chain = { spot: null, source: "no option chain — " + e.message, legs: [] }; }
+  if (!chain.spot) { try { const q = await yahoo(t, "1d", "1m"); chain.spot = q.length ? q[q.length - 1].close : null; } catch { } }
+  if (!chain.spot) throw new Error("no price for " + t + " — " + chain.source); const S = chain.spot;
   const rows = M.ladderOf(chain, now), flipInfo = M.flipOf(chain, now), terr = M.readTerrain(rows, S, flipInfo), gex = gexOf(chain, now);
   // morning ladder baseline for customer-flow (portal's flowOf)
   const bf = path.join(STATE, `ladder-${today}-${t}.json`); let base = null;
@@ -127,6 +153,9 @@ async function one(t, ctxSpy, now, uw) {
     customerFlow: cflow ? { custDelta: r4(cflow.custDelta), custGammaAbove: r4(cflow.custGammaAbove) } : null,
     iv: M.ivBuckets(chain, now), expiries: M.expiriesOf(chain, now, 6), expTab, gexLog: glog.slice(-80), gammaSessions: gs, flow: fl, gai, uwFlow: uw ? (uw._error ? { error: uw._error } : (uw[t] || []).slice(0, 25)) : null, chain: chainOut, error: err };
   fs.writeFileSync(path.join(OUT, "feed", t + ".json"), JSON.stringify(out));
+  try { const months = fs.existsSync(HIST) ? fs.readdirSync(HIST).filter(m => /^\d{4}-\d{2}$/.test(m)).sort().slice(-3) : []; const lines = [];
+    for (const m of months) { const hf2 = path.join(HIST, m, t + ".csv"); if (fs.existsSync(hf2)) { const L = fs.readFileSync(hf2, "utf8").trim().split("\n"); lines.push(...(lines.length ? L.slice(1) : L)); } }
+    if (lines.length > 1) fs.writeFileSync(path.join(OUT, "feed", t + ".hist.json"), JSON.stringify({ symbol: t, cols: lines[0].split(","), rows: lines.slice(1).slice(-60 * 26).map(l => l.split(",")) })); } catch { }
   if (bars5c) fs.writeFileSync(path.join(OUT, "feed", t + ".bars5.json"), JSON.stringify({ symbol: t, at: out.at, cols: ["t", "o", "h", "l", "c", "v"], bars: bars5c }));
   // ML history: one feature row per ticker per 15-min slot (small; committed to the main branch)
   if (np.trading && np.mins >= 570 && np.mins <= 960 && np.mins % 15 < 5) {
