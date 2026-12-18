@@ -1,5 +1,5 @@
 /* ===== APP PART 4: rendering, charts, init ===== */
-const TABS = [['gex', 'GEX Board'], ['plan', 'AI Grid Plan'], ['mon', 'Grid Monitor'], ['cmd', 'Command'], ['mkt', 'Market & Order Flow'], ['fc', 'AI Price Range'], ['grid', 'Grid & Simulator'], ['rec', 'AI Recommendation'], ['opt', 'Options Flow'], ['hedge', 'Hedge Optimiser'],
+const TABS = [['gex', 'GEX Board'], ['live', 'Live Ticker'], ['plan', 'AI Grid Plan'], ['mon', 'Grid Monitor'], ['cmd', 'Command'], ['mkt', 'Market & Order Flow'], ['fc', 'AI Price Range'], ['grid', 'Grid & Simulator'], ['rec', 'AI Recommendation'], ['opt', 'Options Flow'], ['hedge', 'Hedge Optimiser'],
   ['pnl', 'P&L & Round Trips'], ['risk', 'Risk'], ['intel', 'GAI · MAP · Intelligence'], ['bt', 'Backtest'], ['ml', 'Model Performance'], ['logs', 'Journal & Logs']];
 let ACTIVE = 'gex';
 const panel = (title, body, right = '') => `<section class="panel"><h3>${title}<span>${right}</span></h3><div class="pb">${body}</div></section>`;
@@ -249,7 +249,7 @@ function R_intel() {
     <div class="row" style="margin-top:4px"><button onclick="saveExt('${k}')">Save & poll</button><span class="mu">${e.value != null ? `last ${fmt(e.value, 4)} · ${ago(e.t)}` : 'not connected'}${e.err ? ' · <span class="dn">' + esc(e.err) + '</span>' : ''} · logged ${e.log.length}</span></div>`; };
   return `${panel('Combined intelligence', tbl(['Input', 'Signal', 'Current reading', 'Reliability (out-of-sample)', 'Weight'], it.rows.map(r => `<tr><td>${r.name}</td><td>${r.sig == null ? '—' : sgn(r.sig, 2)}</td><td style="text-align:left;white-space:normal">${r.txt}</td><td style="text-align:left;white-space:normal">${r.rel}</td><td>${r.risk ? 'risk filter' : pct(r.wn, 0)}</td></tr>`)) +
     `<div class="note">Weights are non-zero only for inputs with statistically significant out-of-sample predictive power (|t| > 2 on live-logged IC, or positive Brier skill). Nothing is weighted by assumption. Combined directional signal: <b>${it.comb == null ? 'none validated yet' : sgn(it.comb, 2)}</b>.</div>`)}
-   <div class="cols">${panel('GAI adapter', `<div class="note w">I couldn't inspect GAI's definition — your QuantSignal Terminal requires sign-in. Point this adapter at the GAI output (or type values) and the terminal will log it against forward returns to measure its real predictive value.</div>` + extCfg('GAI'))}${panel('MAP adapter', '<div class="note w">Same for MAP — definition not assumed.</div>' + extCfg('MAP'))}</div>`;
+   ${S.feed && !S.feed.error ? panel('GAI & MAP', '<div class="note">GAI and MAP now come from the engine — computed with your QuantSignal portal\'s own code (terrain-math.js: first-hour ignition verdicts; dealer-gamma terrain, walls, flip). See the rows above and the Live Ticker page.</div>') : ''}<div class="cols" style="${S.feed && !S.feed.error ? 'display:none' : ''}">${panel('GAI adapter', `<div class="note w">I couldn't inspect GAI's definition — your QuantSignal Terminal requires sign-in. Point this adapter at the GAI output (or type values) and the terminal will log it against forward returns to measure its real predictive value.</div>` + extCfg('GAI'))}${panel('MAP adapter', '<div class="note w">Same for MAP — definition not assumed.</div>' + extCfg('MAP'))}</div>`;
 }
 function saveExt(k) { const e = EXT[k]; e.url = $(`x_${k}_url`).value.trim(); e.path = $(`x_${k}_path`).value.trim(); e.manual = $(`x_${k}_manual`).value.trim(); e.bullHigh = $(`x_${k}_dir`).value === '1'; store.set('ext_' + k, e); pollExt(k).then(renderActive); }
 function R_bt() {
@@ -279,7 +279,7 @@ function R_logs() {
 function renderLogs() { const el = $('log'); if (el) el.innerHTML = S.logs.slice(0, 300).map(l => `<span class="${l.lvl === 'err' ? 'dn' : l.lvl === 'warn' ? 'wa' : l.lvl === 'fill' ? 'bl' : 'mu'}">${new Date(l.t).toLocaleTimeString('en-GB')}  ${esc(l.msg)}</span>`).join('\n'); }
 
 /* ---------- render loop ---------- */
-const RENDER = { gex: R_gex, plan: R_plan, mon: R_mon, cmd: R_cmd, mkt: R_mkt, fc: R_fc, grid: R_grid, rec: R_rec, opt: R_opt, hedge: R_hedge, pnl: R_pnl, risk: R_risk, intel: R_intel, bt: R_bt, ml: R_ml, logs: R_logs };
+const RENDER = { gex: R_gex, live: R_live, plan: R_plan, mon: R_mon, cmd: R_cmd, mkt: R_mkt, fc: R_fc, grid: R_grid, rec: R_rec, opt: R_opt, hedge: R_hedge, pnl: R_pnl, risk: R_risk, intel: R_intel, bt: R_bt, ml: R_ml, logs: R_logs };
 const STATIC_TABS = new Set(['hedge', 'intel', 'bt', 'rec', 'grid', 'plan', 'gex']); // re-render less often (have inputs)
 let lastStatic = 0;
 function renderActive(force = true) {
@@ -358,7 +358,7 @@ function init() {
   setInterval(() => { if (S.sim) computeHits(); }, 15000);
   setInterval(() => runRecommendation(), 60000);
   setInterval(async () => { await loadFeed(); await buildPlan(); }, 60000);
-  setInterval(() => { monitorTick(); if (ACTIVE === 'mon') renderActive(false); }, 5000);
+  setInterval(() => { monitorTick(); if (ACTIVE === 'mon' || ACTIVE === 'live') renderActive(false); }, 5000);
   setInterval(() => loadBoard().then(() => { if (ACTIVE === 'gex') renderActive(false); }), 30000); loadBoard(true).then(() => renderActive());
   setInterval(() => runML().then(buildPlan), 15 * 60000);
   setInterval(() => refreshOptions(false), 30000);

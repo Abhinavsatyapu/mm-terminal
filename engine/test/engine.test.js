@@ -18,7 +18,11 @@ function yahoo(interval, range) { const ts = [], o = [], h = [], l = [], c = [],
     const dayStart = base - (p.mins - 570) * 60e3; const end = d === 0 ? Math.min(base, dayStart + 390 * 60e3) : dayStart + 390 * 60e3;
     for (let t = dayStart; t < end; t += step * 1000) { const r = (Math.random() - 0.48) * 0.002; const nx = px * (1 + r); ts.push(Math.floor(t / 1000)); o.push(px); c.push(nx); h.push(Math.max(px, nx) * 1.0005); l.push(Math.min(px, nx) * 0.9995); v.push(Math.round(5000 + Math.random() * 5000)); px = nx; } }
   return { chart: { result: [{ timestamp: ts, indicators: { quote: [{ open: o, high: h, low: l, close: c, volume: v }] } }] } }; }
-global.fetch = async (url) => { const u = String(url); const body = u.includes('api.nasdaq.com') && u.includes('option-chain') ? nasdaq() : u.includes('/v8/finance/chart/') ? yahoo(/interval=(\w+)/.exec(u)[1], /range=(\w+)/.exec(u)[1]) : null;
+function cboe() { const opts = []; for (const e of exps) { const ymd = e.toISOString().slice(2, 10).replace(/-/g, ''); for (let K = 110; K <= 165; K += 2.5) { const T = (e - now) / 864e5 / 365;
+    for (const cp of ['C', 'P']) { const px = MM.bs(S, K, T, 0.5, cp).price; const oi = cp === 'C' ? (K >= S ? 4000 * Math.exp(-((K - 145) ** 2) / 60) + 200 : 300) : (K <= S ? 1500 * Math.exp(-((K - 125) ** 2) / 60) + 100 : 100);
+      opts.push({ option: `NVDA${ymd}${cp}${String(Math.round(K * 1000)).padStart(8, '0')}`, bid: +(px * 0.98).toFixed(2), ask: +(px * 1.02 + 0.01).toFixed(2), iv: 0.5, open_interest: Math.round(oi), volume: 100, last_trade_price: +px.toFixed(2) }); } } }
+  return { timestamp: new Date().toISOString(), data: { symbol: 'NVDA', current_price: S, options: opts } }; }
+global.fetch = async (url) => { const u = String(url); const body = u.includes('cdn.cboe.com/api/global/delayed_quotes/options') ? cboe() : u.includes('api.nasdaq.com') && u.includes('option-chain') ? nasdaq() : u.includes('/v8/finance/chart/') ? yahoo(/interval=(\w+)/.exec(u)[1], /range=(\w+)/.exec(u)[1]) : null;
   return { ok: !!body, status: body ? 200 : 404, json: async () => body, text: async () => JSON.stringify(body), headers: { get: () => null, getSetCookie: () => [] } }; };
 (async () => {
   const eng = require('../run.js'); const idx = await eng.cycle();
@@ -31,5 +35,6 @@ global.fetch = async (url) => { const u = String(url); const body = u.includes('
   assert(f.expiries && f.expiries.length >= 1);
   if (nyParts(now).trading && nyParts(now).mins > 580 && nyParts(now).mins < 960) { assert(f.flow && f.flow.rvol5 > 0, 'rvol ' + JSON.stringify(f.flow)); assert(f.gai && f.gai.up && f.gai.down); }
   assert(fs.existsSync(tmp + '/out/feed/NVDA.bars5.json'));
+  assert(f.source.startsWith('Cboe'), 'Cboe primary: ' + f.source); assert(f.expTab.length >= 2 && f.expTab[0].net > 0 && f.expTab[0].lo < S && f.expTab[0].hi > S, JSON.stringify(f.expTab[0])); assert(f.gexLog.length >= 1);
   console.log('engine OK:', JSON.stringify({ gex: f.gex.norm, terrain: f.map.terrain, flip: f.map.flip, cw: f.map.callWall, pw: f.map.putWall, rvol: f.flow && f.flow.rvol5, gaiUp: f.gai && f.gai.up.verdict, src: f.source, contracts: f.chain.length, iv: f.iv }));
 })().catch(e => { console.error('FAIL', e); process.exit(1); });

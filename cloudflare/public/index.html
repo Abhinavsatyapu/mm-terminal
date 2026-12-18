@@ -1050,14 +1050,15 @@ function onTrade(px, sz, side, t) {
 function trackWalls() {
   const all = [...S.book.bids.map(x => ({ px: x[0], sz: x[1], side: 'bid' })), ...S.book.asks.map(x => ({ px: x[0], sz: x[1], side: 'ask' }))];
   if (all.length < 6) return; const med = Q.quantile(all.map(x => x.sz), 0.5); const now = Date.now(); const seen = new Set();
-  for (const l of all) { if (l.sz >= 5 * med && l.sz * l.px > 20000) { seen.add(l.px); const w = OF.walls.get(l.px);
+  const depthN = Q.sum(all.map(x => x.sz * x.px)) || 1;
+  for (const l of all) { if (l.sz >= 5 * med && l.sz * l.px > Math.max(50000, 0.08 * depthN)) { seen.add(l.px); const w = OF.walls.get(l.px);
       if (w) { w.sz = l.sz; w.max = Math.max(w.max, l.sz); w.last = now; if (l.sz > w.prevSz * 1.05 && w.traded > 0) w.replenish++; w.prevSz = l.sz; }
       else OF.walls.set(l.px, { px: l.px, side: l.side, sz: l.sz, max: l.sz, prevSz: l.sz, first: now, last: now, traded: 0, replenish: 0 }); } }
   const m = mid();
   for (const [px, w] of OF.walls) if (!seen.has(px)) {
     const inRange = S.book.bids.length && px >= S.book.bids[S.book.bids.length - 1][0] && px <= S.book.asks[S.book.asks.length - 1][0];
-    if (now - w.last > 1500) { OF.walls.delete(px);
-      if (inRange || Math.abs(px - m) / m < 0.002) { const kind = w.traded >= 0.5 * w.max ? 'EXECUTED / absorbed' : (now - w.first < 10000 ? 'PULLED quickly (spoof-like)' : 'withdrawn');
+    if (now - w.last > 1500) { OF.walls.delete(px); const life = w.last - w.first; const crossed = w.side === 'bid' ? m <= px : m >= px;
+      if (life >= 3000 && (inRange || Math.abs(px - m) / m < 0.002)) { const kind = w.traded >= 0.5 * w.max || crossed ? 'EXECUTED / absorbed' : (life < 15000 ? 'PULLED quickly (spoof-like)' : 'withdrawn');
         OF.wallEvents.unshift({ t: now, px, side: w.side, max: w.max, traded: w.traded, life: (now - w.first) / 1000, kind }); OF.wallEvents.length = Math.min(OF.wallEvents.length, 40); } } }
 }
 function computeOrderFlow() {
@@ -1641,6 +1642,8 @@ function monitorTick() {
   // 6. volatility regime
   if (S.hmm?.pHigh > 0.85 && of && Math.abs(of.flow5) > 0.4) add('REDUCE', 'vol', 'High-volatility regime with one-sided flow', 'Widen the step and halve size.');
   if (Q.usSession() !== 'RTH') add('WATCH', 'session', `US market ${Q.usSession()}`, 'Perp trades against a stale stock price — gap risk at the open.');
+  const LD = liveDecision(); if (LD) { if (dir > 0 && LD.top.length >= 3) add('EXIT', 'top', `TOP FORMED — distribution (${LD.top.length}/10): ${LD.top.slice(0, 3).join('; ')}`, `Exit / take profit on the long near ${fl(px)}${F?.flow?.vwap ? `; else on a VWAP retest ${fl(F.flow.vwap)}` : ''}. Stop accumulating.`);
+    if (dir < 0 && LD.bottom.length >= 3) add('EXIT', 'bottom', `BOTTOM FORMED — accumulation (${LD.bottom.length}/10): ${LD.bottom.slice(0, 3).join('; ')}`, `Cover the short near ${fl(px)}. Stop adding shorts.`); }
   const rank = { EXIT: 3, REDUCE: 2, WATCH: 1, INFO: 0 }; out.sort((a, b) => rank[b.sev] - rank[a.sev]);
   const top = out[0]; const verdict = !top || top.sev === 'INFO' ? 'HOLD — grid conditions OK' : top.sev === 'EXIT' ? 'EXIT' : top.sev === 'REDUCE' ? 'STOP ACCUMULATING / REDUCE' : 'WATCH';
   const prev = S.monState?.verdict; S.monState = { t: Date.now(), verdict, items: out, px };
@@ -1668,8 +1671,91 @@ function R_mon() {
 }
 function R_gexRegime() { const R = marketRegime(); return `<div class="rec" style="margin:6px 0;${R.cls === 'up' ? 'border-color:#1a5c3e;background:#06150e' : R.cls === 'dn' ? 'border-color:#6b1d24;background:#1a070a' : ''}"><b class="${R.cls}">MARKET REGIME: ${R.label}</b><div class="mu">SPY GEX ${R.spy != null ? R.spy.toFixed(3) : '—'} · QQQ GEX ${R.qqq != null ? R.qqq.toFixed(3) : '—'} · IWM GEX ${R.iwm != null ? R.iwm.toFixed(3) : '—'} · +GEX breadth ${R.breadth != null ? pct(R.breadth, 0) + ' of ' + R.n + ' stocks' : '—'} (same reading as your Zone Monitor)</div></div>`; }
 
+/* ===== Live Ticker: order flow + options flow + gamma, START GRID / TOP FORMED decision ===== */
+function liveDecision() {
+  const f = S.feed && !S.feed.error ? S.feed : null, of = S.of, px = mid(); if (!px) return null;
+  const thr = +store.get('gexThr', 0.1), g = f?.gex?.norm ?? null, dir = g == null ? 0 : g >= thr ? 1 : g <= -thr ? -1 : 0;
+  const fl = f?.flow || {}, rows = fl.rows || [], last = rows[rows.length - 1], sig1h = S.fc[60]?.champion?.sigmaH || 0.006;
+  const glog = f?.gexLog || []; const gNow = glog.length ? glog[glog.length - 1][1] : g, g30 = glog.length > 6 ? glog[Math.max(0, glog.length - 12)][1] : null;
+  const pulled = side => OF.wallEvents.filter(e => Date.now() - e.t < 120e3 && e.kind.startsWith('PULLED') && e.side === side).length;
+  const T = [], B = []; const c = (arr, ok, why) => { if (ok) arr.push(why); };
+  // TOP / distribution
+  c(T, fl.hod && px >= fl.hod * (1 - 0.3 * sig1h), `price at/near high of day ${fl.hod?.toFixed(2)}`);
+  c(T, f?.map?.callWall && px >= f.map.callWall * 0.997, `at/above call wall ${f?.map?.callWall}`);
+  c(T, fl.vwap && (px / fl.vwap - 1) > 1.5 * sig1h, `extended ${(((px / (fl.vwap || px)) - 1) * 100).toFixed(2)}% above VWAP`);
+  c(T, fl.sig15Ratio != null && fl.sig15Ratio < -0.1 && last && last[1] >= (rows[rows.length - 4]?.[1] ?? 0), `selling into strength: 15-min tape ${(fl.sig15Ratio * 100).toFixed(0)}% net while price holds up`);
+  c(T, last && last[3] >= 1.8 && last[4] < 0, `climax volume: RVOL ${last?.[3]}× on a net-sell 5-min bar`);
+  c(T, of && of.flow5 < -0.25 && Math.abs(of.dP5) < 0.5 * sig1h, `live: sellers aggressive (${(of?.flow5 * 100).toFixed(0)}%) but offers absorb — distribution`);
+  c(T, of && of.score < -35, `live order-flow score ${of?.score.toFixed(0)}`);
+  c(T, pulled('bid') >= 4, `${pulled('bid')} large bids pulled in 2 min`);
+  c(T, g30 != null && gNow != null && gNow < g30 - 0.1, `GEX falling ${g30?.toFixed(2)} → ${gNow?.toFixed(2)} in 30 min`);
+  c(T, f?.gai?.up?.verdict === 'TRAP', 'GAI up-side verdict TRAP');
+  // BOTTOM / accumulation (mirror)
+  c(B, fl.lod && px <= fl.lod * (1 + 0.3 * sig1h), `price at/near low of day ${fl.lod?.toFixed(2)}`);
+  c(B, f?.map?.putWall && px <= f.map.putWall * 1.003, `at/below put wall ${f?.map?.putWall}`);
+  c(B, fl.vwap && (1 - px / fl.vwap) > 1.5 * sig1h, `stretched ${((1 - px / (fl.vwap || px)) * 100).toFixed(2)}% below VWAP`);
+  c(B, fl.sig15Ratio != null && fl.sig15Ratio > 0.1 && last && last[1] <= (rows[rows.length - 4]?.[1] ?? Infinity), `buying into weakness: 15-min tape +${(fl.sig15Ratio * 100).toFixed(0)}% while price holds down`);
+  c(B, last && last[3] >= 1.8 && last[4] > 0, `climax volume: RVOL ${last?.[3]}× on a net-buy 5-min bar`);
+  c(B, of && of.flow5 > 0.25 && Math.abs(of.dP5) < 0.5 * sig1h, `live: buyers aggressive (${(of?.flow5 * 100).toFixed(0)}%) but bids absorb — accumulation`);
+  c(B, of && of.score > 35, `live order-flow score +${of?.score.toFixed(0)}`);
+  c(B, pulled('ask') >= 4, `${pulled('ask')} large offers pulled in 2 min`);
+  c(B, g30 != null && gNow != null && gNow > g30 + 0.1, `GEX rising ${g30?.toFixed(2)} → ${gNow?.toFixed(2)}`);
+  c(B, f?.gai?.down?.verdict === 'TRAP', 'GAI down-side verdict TRAP');
+  // START GRID checklist
+  const fresh = f && Date.now() - Date.parse(f.at) < 12 * 6e4; const rth = Q.usSession() === 'RTH';
+  const hz = typeof planHorizon === 'function' ? planHorizon() : null;
+  const chk = [
+    ['US regular session', rth, Q.usSession()],
+    ['Engine data fresh (<12 min)', !!fresh, f ? ago(Date.parse(f.at)) : 'no feed'],
+    ['GEX gives a direction (|GEX| ≥ ' + thr + ')', dir !== 0, g == null ? 'GEX unavailable' : `GEX ${g.toFixed(3)} → ${dir > 0 ? 'NET LONG' : dir < 0 ? 'NET SHORT' : 'NEUTRAL (hedged grid only)'}`],
+    ['No top/bottom forming against the direction', dir > 0 ? T.length < 3 : dir < 0 ? B.length < 3 : (T.length < 3 && B.length < 3), `top ${T.length}/10 · bottom ${B.length}/10`],
+    ['RVOL not extreme (< 3×)', !(fl.rvol5 >= 3), `RVOL ${fl.rvol5 ?? '—'}×`],
+    ['Live order flow not strongly against', !(of && of.score * (dir || 1) < -40), `score ${of ? of.score.toFixed(0) : '—'}`],
+    ['Price inside predicted range', !hz || (px > hz.lo && px < hz.hi), hz ? `${hz.lo.toFixed(2)} – ${hz.hi.toFixed(2)} (${hz.label})` : '—'],
+    ['Spread normal (< 5 bp)', S.mkt.bid ? (S.mkt.ask - S.mkt.bid) / px * 1e4 < 5 : false, S.mkt.bid ? ((S.mkt.ask - S.mkt.bid) / px * 1e4).toFixed(2) + ' bp' : '—']];
+  const allOk = chk.every(x => x[1]);
+  let verdict, cls, action;
+  if (T.length >= 3) { verdict = 'TOP FORMED — distribution'; cls = 'dn'; action = dir >= 0 ? `Exit / take profit on longs near ${px.toFixed(2)}${fl.vwap ? `; if not filled, exit on a retest of VWAP ${fl.vwap.toFixed(2)}` : ''}. Stop accumulating. Don't start a long grid here.` : `Supports your NET SHORT: start/add the short grid near ${px.toFixed(2)}.`; }
+  else if (B.length >= 3) { verdict = 'BOTTOM FORMED — accumulation'; cls = 'up'; action = dir <= 0 ? `Cover shorts near ${px.toFixed(2)}; stop adding shorts.` : `Supports your NET LONG: start/add the long grid near ${px.toFixed(2)}.`; }
+  else if (allOk) { verdict = `START GRID — ${dir > 0 ? 'NET LONG' : 'NET SHORT'}`; cls = dir > 0 ? 'up' : 'dn'; action = 'All checks pass. Open AI Grid Plan → Approve to start (paper), then the Grid Monitor watches it every 5 s.'; }
+  else { verdict = 'WAIT'; cls = 'wa'; action = 'Not all conditions are in place: ' + chk.filter(x => !x[1]).map(x => x[0]).join(' · '); }
+  return { verdict, cls, action, dir, g, top: T, bottom: B, chk, px };
+}
+function R_live() {
+  const f = S.feed && !S.feed.error ? S.feed : null, of = S.of, D = liveDecision(); const syms = (S.universe || []).map(u => u.name);
+  const pick = `<div class="row"><label style="width:180px">Ticker<select onchange="switchSym(this.value)">${syms.map(x => `<option ${x === S.sym ? 'selected' : ''}>${x}</option>`).join('')}</select></label>
+    <span class="mu">Live order flow (Hyperliquid book & trades) every 5 s · options, GEX, RVOL, tape from the engine every ~2 min (Cboe/Nasdaq/Yahoo — same sources as your dashboard) · ${f ? 'engine ' + ago(Date.parse(f.at)) : 'engine feed not loaded'}</span></div>`;
+  const strip = (S.board.rows || []).filter(r => ['SPY', 'QQQ', 'IWM'].includes(r.symbol)).map(r => `<div class="kpi"><span>${r.symbol} · GEX ${r.gex ? sgn(r.gex.norm, 2) : '—'}</span><b>${fmt(r.spot, 2)} <span class="${(r.flow?.last / r.flow?.open - 1) >= 0 ? 'up' : 'dn'}" style="font-size:12px">${r.flow?.open ? sgn((r.flow.last / r.flow.open - 1) * 100, 2) + '%' : ''}</span></b><span>tape ${r.flow?.sigRatio != null ? pct(r.flow.sigRatio, 0) : '—'} · RVOL ${r.flow?.rvol5 ?? '—'}×</span></div>`).join('');
+  const dec = !D ? '<div class="note">waiting for live price…</div>' : `<div class="rec ${D.cls === 'dn' ? 'no' : ''}" style="${D.cls === 'up' ? 'border-color:#1a5c3e;background:#06150e' : ''}"><div class="big ${D.cls}">${D.verdict}</div><div class="ac" style="margin-top:4px"><b>What to do:</b> ${esc(D.action)}</div>
+     <div class="cols" style="margin-top:6px"><div><h4>Top / distribution evidence (${D.top.length}/10 — 3 = TOP FORMED)</h4><ul class="ev">${D.top.map(x => `<li class="dn">${esc(x)}</li>`).join('') || '<li class="mu">none</li>'}</ul></div>
+     <div><h4>Bottom / accumulation evidence (${D.bottom.length}/10)</h4><ul class="ev">${D.bottom.map(x => `<li class="up">${esc(x)}</li>`).join('') || '<li class="mu">none</li>'}</ul></div>
+     <div><h4>Start-grid checklist</h4><ul class="ev">${D.chk.map(x => `<li class="${x[1] ? 'up' : 'dn'}">${x[1] ? '✓' : '✗'} ${esc(x[0])} <span class="mu">— ${esc(x[2])}</span></li>`).join('')}</ul></div></div>
+     <div class="row" style="margin-top:6px"><button class="pri" onclick="openPlanFor('${S.sym}')">Open AI Grid Plan ▸</button><button onclick="ACTIVE='mon';renderActive()">Grid Monitor ▸</button></div></div>`;
+  const ofp = of ? `<div class="kpis">${kpi('Order-flow score', `<span class="${of.score >= 0 ? 'up' : 'dn'}">${fmt(of.score, 0)}</span>`)}${kpi('Aggressive buy / sell 1m', `${fmt(of.buy1, 2)} / ${fmt(of.sell1, 2)}`)}${kpi('5-min aggressor flow', pct(of.flow5, 0))}${kpi('CVD (session)', fmt(of.cvd, 2))}${kpi('Book imbalance top-20', pct(of.i20, 0))}${kpi('Depth ±0.5% vs avg', pct(of.withdraw, 0))}${kpi('Trade velocity', fmt(of.velocity, 1) + '/s')}${kpi('Adverse selection', of.advSel != null ? fmt(of.advSel, 2) + 'bp' : 'warming up')}</div>
+    <ul class="ev">${of.ev.map(e => `<li>${esc(e)}</li>`).join('')}</ul>${tbl(['Wall', 'Side', 'Size', 'Traded', 'Age s'], of.walls.slice(0, 6).map(w => `<tr><td>${fp(w.px)}</td><td class="${w.side === 'bid' ? 'up' : 'dn'}">${w.side}</td><td>${fmt(w.sz, 2)}</td><td>${fmt(w.traded, 2)}</td><td>${((Date.now() - w.first) / 1000).toFixed(0)}</td></tr>`))}
+    <h4>Wall events (pulled vs executed)</h4>${tbl(['Time', 'Price', 'Side', 'Interpretation'], OF.wallEvents.slice(0, 6).map(e => `<tr><td>${ts(e.t)}</td><td>${fp(e.px)}</td><td>${e.side}</td><td style="text-align:left">${e.kind}</td></tr>`))}` : '<div class="note">connecting to live book…</div>';
+  const I = S.opt.intel; const uw = Array.isArray(f?.uwFlow) ? f.uwFlow : [];
+  const opp = f ? `<div class="kpis">${kpi('GEX score', f.gex ? sgn(f.gex.norm, 3) : '—')}${kpi('MAP', `${f.map.terrain} · ${f.map.loc}`)}${kpi('Gamma flip', fmt(f.map.flip, 2))}${kpi('Call / put wall', `${f.map.callWall ?? '—'} / ${f.map.putWall ?? '—'}`)}${kpi('Put/Call vol · OI', I ? `${fmt(I.pcVol, 2)} · ${fmt(I.pcOI, 2)}` : '—')}${kpi('Front 25Δ skew', I?.front?.rr25 != null ? sgn(I.front.rr25 * 100, 1) + ' vol' : '—')}${kpi('ATM IV', f.iv?.front != null ? fmt(f.iv.front, 1) + '%' : '—')}${kpi('GAI up / down', `${f.gai?.up?.verdict || '—'} / ${f.gai?.down?.verdict || '—'}`)}</div>
+    <h4>Expiries — net dealer $Γ per 1% move, biggest strike, 1-σ expected range</h4>${tbl(['Expiry', 'DTE', 'Net $Γ', 'Biggest strike', 'ATM IV', 'Expected range'], (f.expTab || []).map(e => `<tr><td>${e.exp}</td><td>${e.dte}</td><td class="${e.net >= 0 ? 'up' : 'dn'}">${usd(e.net, 0)}</td><td>${e.strike ? `${e.strike.K} (${sgn(e.strike.dist, 2)}%, ${fmt(e.strike.c, 0)}c / ${fmt(e.strike.p, 0)}p)` : '—'}</td><td>${e.atmIv != null ? pct(e.atmIv) : '—'}</td><td>${e.lo != null ? `${fmt(e.lo, 2)} – ${fmt(e.hi, 2)}` : '—'}</td></tr>`))}
+    <h4>Unusual activity (volume > 2× OI)</h4>${tbl(['Contract', 'Vol', 'OI', 'IV'], (I?.unusual || []).slice(0, 8).map(x => `<tr><td>${x.name}</td><td>${fmt(x.vol, 0)}</td><td>${fmt(x.oi, 0)}</td><td>${pct(x.iv)}</td></tr>`))}
+    ${uw.length ? `<h4>Unusual Whales flow alerts</h4>${tbl(['Time', 'Type', 'Strike', 'Expiry', 'Premium', 'Ask-side', 'Bid-side', 'Rule'], uw.slice(0, 10).map(a => `<tr><td>${a.at ? ts(Date.parse(a.at)) : '—'}</td><td>${esc(a.type || '')}</td><td>${a.strike ?? '—'}</td><td>${esc(a.expiry || '')}</td><td>${usd(a.premium, 0)}</td><td>${usd(a.ask_side, 0)}</td><td>${usd(a.bid_side, 0)}</td><td>${esc(a.rule || '')}${a.sweep ? ' · sweep' : ''}</td></tr>`))}` : '<div class="note">Sweeps/blocks: add your Unusual Whales key as GitHub secret UW_API_KEY to stream flow alerts here.</div>'}
+    <div class="note">Source: ${esc(f.source)}</div>` : `<div class="note w">${S.feed?.error ? esc(S.feed.error) : 'Engine feed not loaded'}</div>`;
+  const near = (mins) => { const L = f?.gexLog || []; let best = null; for (const x of L) if (x[0] <= mins + 5) best = x; return best; };
+  const rows = (f?.flow?.rows || []).slice().reverse().map((r, i, a) => { const gx = near(r[0]), prev = a[i + 1] ? near(a[i + 1][0]) : null; const read = r[4] > 0 && (a[i + 1] ? r[1] >= a[i + 1][1] : true) ? 'buyers lifting' : r[4] < 0 && (a[i + 1] ? r[1] <= a[i + 1][1] : true) ? 'sellers hitting' : r[4] > 0 ? 'buying absorbed' : r[4] < 0 ? 'selling absorbed' : '—';
+    const hm = m => `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
+    return `<tr><td>${hm(r[0])}–${hm(r[0] + 5)}</td><td>${fmt(r[1], 2)}</td><td>${gx ? `${gx[3] ?? '—'} / ${gx[4] ?? '—'}` : '—'}</td><td>${fmt(r[2], 0)}</td><td class="${r[3] >= 2 ? 'ac' : ''}">${r[3] != null ? fmt(r[3], 2) + '×' : '—'}</td><td class="${r[4] >= 0 ? 'up' : 'dn'}">${fmt(r[4], 0)}</td><td class="${r[5] >= 0 ? 'up' : 'dn'}">${fmt(r[5], 0)}</td><td style="text-align:left">${read}</td><td>${gx ? sgn(gx[1], 3) : '—'}</td><td>${gx && prev ? sgn(gx[1] - prev[1], 3) : '—'}</td></tr>`; });
+  const fl = f?.flow; const sess = (f?.gammaSessions || []).map(x => `<span class="pill ${x.norm > 0 ? 'live' : 'stale'}" style="animation:none">${x.day.slice(5)} ${x.norm > 0 ? '+γ' : '−γ'}</span>`).join(' ');
+  const scan = (S.board.rows || []).filter(r => r.flow).map(r => ({ r, rv: r.flow.rvol5, z: r.flow.z5 })).sort((a, b) => (b.rv ?? 0) - (a.rv ?? 0)).slice(0, 15)
+    .map(({ r }) => { const F2 = r.flow; const gates = [F2.rvol5 >= 2, F2.z5 >= 2, F2.stack >= 1.5]; const side = F2.sigRatio > 0.05 ? 'BUY' : F2.sigRatio < -0.05 ? 'SELL' : '—';
+      return `<tr${r.symbol === S.sym ? ' class="hl"' : ''}><td>${(S.universe || []).some(u => u.name === r.symbol) ? `<button onclick="switchSym('${r.symbol}')">${r.symbol}</button>` : r.symbol}</td><td>${fmt(F2.last, 2)}</td><td class="${F2.last >= F2.open ? 'up' : 'dn'}">${F2.open ? sgn((F2.last / F2.open - 1) * 100, 2) + '%' : '—'}</td><td>${F2.rvol5 ?? '—'}×</td><td>${F2.z5 ?? '—'}</td><td>${gates.map(x => x ? '✓' : '·').join(' ')}</td><td>${F2.stack ?? '—'}×</td><td>${F2.last > F2.pdh ? '<span class="up">> PDH</span>' : F2.last < F2.pdl ? '<span class="dn">< PDL</span>' : 'inside'}</td><td class="${side === 'BUY' ? 'up' : side === 'SELL' ? 'dn' : ''}">${side}</td><td class="${F2.sigRatio >= 0 ? 'up' : 'dn'}">${pct(F2.sigRatio, 0)}</td><td>${r.gex ? sgn(r.gex.norm, 2) : '—'}</td></tr>`; });
+  return panel(`Live ticker — ${S.sym} · ${fp(mid())}`, pick + (strip ? `<div class="kpis" style="margin-top:6px">${strip}</div>` : '') + '<div style="margin-top:8px"></div>' + dec)
+    + `<div class="cols">${panel('Order flow — live every 5 s (Hyperliquid)', ofp)}${panel('Options flow & gamma (engine)', opp)}</div>`
+    + panel(`${S.sym} — by 5-minute interval${fl ? ` · VWAP ${fmt(fl.vwap, 2)} · HOD ${fmt(fl.hod, 2)} / LOD ${fmt(fl.lod, 2)} · PDH ${fmt(fl.pdh, 2)} · PDL ${fmt(fl.pdl, 2)} · RVOL base ${fl.sessions} sessions` : ''}`, rows.length ? tbl(['Interval', 'Price', 'Walls (call / put)', 'Vol', 'RVOL', 'Signed vol', 'Running', 'Read', '$Γ at spot', 'Δ$Γ'], rows) : '<div class="note">No intraday rows yet (fills in during the US session).</div>')
+    + `<div class="cols">${panel('Gamma by session — last 20 (stored by the engine)', sess || '<div class="note">Builds up one session per day from now.</div>')}${panel('Candidate scan — RVOL ≥ 2× · z ≥ 2 · day stack ≥ 1.5×', tbl(['Sym', 'Last', 'Day', 'RVOL 5m', 'z', 'Gates', 'Stack', 'PDH/PDL', 'Side', 'Tape', 'GEX'], scan))}</div>`;
+}
+
 /* ===== APP PART 4: rendering, charts, init ===== */
-const TABS = [['gex', 'GEX Board'], ['plan', 'AI Grid Plan'], ['mon', 'Grid Monitor'], ['cmd', 'Command'], ['mkt', 'Market & Order Flow'], ['fc', 'AI Price Range'], ['grid', 'Grid & Simulator'], ['rec', 'AI Recommendation'], ['opt', 'Options Flow'], ['hedge', 'Hedge Optimiser'],
+const TABS = [['gex', 'GEX Board'], ['live', 'Live Ticker'], ['plan', 'AI Grid Plan'], ['mon', 'Grid Monitor'], ['cmd', 'Command'], ['mkt', 'Market & Order Flow'], ['fc', 'AI Price Range'], ['grid', 'Grid & Simulator'], ['rec', 'AI Recommendation'], ['opt', 'Options Flow'], ['hedge', 'Hedge Optimiser'],
   ['pnl', 'P&L & Round Trips'], ['risk', 'Risk'], ['intel', 'GAI · MAP · Intelligence'], ['bt', 'Backtest'], ['ml', 'Model Performance'], ['logs', 'Journal & Logs']];
 let ACTIVE = 'gex';
 const panel = (title, body, right = '') => `<section class="panel"><h3>${title}<span>${right}</span></h3><div class="pb">${body}</div></section>`;
@@ -1919,7 +2005,7 @@ function R_intel() {
     <div class="row" style="margin-top:4px"><button onclick="saveExt('${k}')">Save & poll</button><span class="mu">${e.value != null ? `last ${fmt(e.value, 4)} · ${ago(e.t)}` : 'not connected'}${e.err ? ' · <span class="dn">' + esc(e.err) + '</span>' : ''} · logged ${e.log.length}</span></div>`; };
   return `${panel('Combined intelligence', tbl(['Input', 'Signal', 'Current reading', 'Reliability (out-of-sample)', 'Weight'], it.rows.map(r => `<tr><td>${r.name}</td><td>${r.sig == null ? '—' : sgn(r.sig, 2)}</td><td style="text-align:left;white-space:normal">${r.txt}</td><td style="text-align:left;white-space:normal">${r.rel}</td><td>${r.risk ? 'risk filter' : pct(r.wn, 0)}</td></tr>`)) +
     `<div class="note">Weights are non-zero only for inputs with statistically significant out-of-sample predictive power (|t| > 2 on live-logged IC, or positive Brier skill). Nothing is weighted by assumption. Combined directional signal: <b>${it.comb == null ? 'none validated yet' : sgn(it.comb, 2)}</b>.</div>`)}
-   <div class="cols">${panel('GAI adapter', `<div class="note w">I couldn't inspect GAI's definition — your QuantSignal Terminal requires sign-in. Point this adapter at the GAI output (or type values) and the terminal will log it against forward returns to measure its real predictive value.</div>` + extCfg('GAI'))}${panel('MAP adapter', '<div class="note w">Same for MAP — definition not assumed.</div>' + extCfg('MAP'))}</div>`;
+   ${S.feed && !S.feed.error ? panel('GAI & MAP', '<div class="note">GAI and MAP now come from the engine — computed with your QuantSignal portal\'s own code (terrain-math.js: first-hour ignition verdicts; dealer-gamma terrain, walls, flip). See the rows above and the Live Ticker page.</div>') : ''}<div class="cols" style="${S.feed && !S.feed.error ? 'display:none' : ''}">${panel('GAI adapter', `<div class="note w">I couldn't inspect GAI's definition — your QuantSignal Terminal requires sign-in. Point this adapter at the GAI output (or type values) and the terminal will log it against forward returns to measure its real predictive value.</div>` + extCfg('GAI'))}${panel('MAP adapter', '<div class="note w">Same for MAP — definition not assumed.</div>' + extCfg('MAP'))}</div>`;
 }
 function saveExt(k) { const e = EXT[k]; e.url = $(`x_${k}_url`).value.trim(); e.path = $(`x_${k}_path`).value.trim(); e.manual = $(`x_${k}_manual`).value.trim(); e.bullHigh = $(`x_${k}_dir`).value === '1'; store.set('ext_' + k, e); pollExt(k).then(renderActive); }
 function R_bt() {
@@ -1949,7 +2035,7 @@ function R_logs() {
 function renderLogs() { const el = $('log'); if (el) el.innerHTML = S.logs.slice(0, 300).map(l => `<span class="${l.lvl === 'err' ? 'dn' : l.lvl === 'warn' ? 'wa' : l.lvl === 'fill' ? 'bl' : 'mu'}">${new Date(l.t).toLocaleTimeString('en-GB')}  ${esc(l.msg)}</span>`).join('\n'); }
 
 /* ---------- render loop ---------- */
-const RENDER = { gex: R_gex, plan: R_plan, mon: R_mon, cmd: R_cmd, mkt: R_mkt, fc: R_fc, grid: R_grid, rec: R_rec, opt: R_opt, hedge: R_hedge, pnl: R_pnl, risk: R_risk, intel: R_intel, bt: R_bt, ml: R_ml, logs: R_logs };
+const RENDER = { gex: R_gex, live: R_live, plan: R_plan, mon: R_mon, cmd: R_cmd, mkt: R_mkt, fc: R_fc, grid: R_grid, rec: R_rec, opt: R_opt, hedge: R_hedge, pnl: R_pnl, risk: R_risk, intel: R_intel, bt: R_bt, ml: R_ml, logs: R_logs };
 const STATIC_TABS = new Set(['hedge', 'intel', 'bt', 'rec', 'grid', 'plan', 'gex']); // re-render less often (have inputs)
 let lastStatic = 0;
 function renderActive(force = true) {
@@ -2028,7 +2114,7 @@ function init() {
   setInterval(() => { if (S.sim) computeHits(); }, 15000);
   setInterval(() => runRecommendation(), 60000);
   setInterval(async () => { await loadFeed(); await buildPlan(); }, 60000);
-  setInterval(() => { monitorTick(); if (ACTIVE === 'mon') renderActive(false); }, 5000);
+  setInterval(() => { monitorTick(); if (ACTIVE === 'mon' || ACTIVE === 'live') renderActive(false); }, 5000);
   setInterval(() => loadBoard().then(() => { if (ACTIVE === 'gex') renderActive(false); }), 30000); loadBoard(true).then(() => renderActive());
   setInterval(() => runML().then(buildPlan), 15 * 60000);
   setInterval(() => refreshOptions(false), 30000);

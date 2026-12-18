@@ -24,14 +24,15 @@ function onTrade(px, sz, side, t) {
 function trackWalls() {
   const all = [...S.book.bids.map(x => ({ px: x[0], sz: x[1], side: 'bid' })), ...S.book.asks.map(x => ({ px: x[0], sz: x[1], side: 'ask' }))];
   if (all.length < 6) return; const med = Q.quantile(all.map(x => x.sz), 0.5); const now = Date.now(); const seen = new Set();
-  for (const l of all) { if (l.sz >= 5 * med && l.sz * l.px > 20000) { seen.add(l.px); const w = OF.walls.get(l.px);
+  const depthN = Q.sum(all.map(x => x.sz * x.px)) || 1;
+  for (const l of all) { if (l.sz >= 5 * med && l.sz * l.px > Math.max(50000, 0.08 * depthN)) { seen.add(l.px); const w = OF.walls.get(l.px);
       if (w) { w.sz = l.sz; w.max = Math.max(w.max, l.sz); w.last = now; if (l.sz > w.prevSz * 1.05 && w.traded > 0) w.replenish++; w.prevSz = l.sz; }
       else OF.walls.set(l.px, { px: l.px, side: l.side, sz: l.sz, max: l.sz, prevSz: l.sz, first: now, last: now, traded: 0, replenish: 0 }); } }
   const m = mid();
   for (const [px, w] of OF.walls) if (!seen.has(px)) {
     const inRange = S.book.bids.length && px >= S.book.bids[S.book.bids.length - 1][0] && px <= S.book.asks[S.book.asks.length - 1][0];
-    if (now - w.last > 1500) { OF.walls.delete(px);
-      if (inRange || Math.abs(px - m) / m < 0.002) { const kind = w.traded >= 0.5 * w.max ? 'EXECUTED / absorbed' : (now - w.first < 10000 ? 'PULLED quickly (spoof-like)' : 'withdrawn');
+    if (now - w.last > 1500) { OF.walls.delete(px); const life = w.last - w.first; const crossed = w.side === 'bid' ? m <= px : m >= px;
+      if (life >= 3000 && (inRange || Math.abs(px - m) / m < 0.002)) { const kind = w.traded >= 0.5 * w.max || crossed ? 'EXECUTED / absorbed' : (life < 15000 ? 'PULLED quickly (spoof-like)' : 'withdrawn');
         OF.wallEvents.unshift({ t: now, px, side: w.side, max: w.max, traded: w.traded, life: (now - w.first) / 1000, kind }); OF.wallEvents.length = Math.min(OF.wallEvents.length, 40); } } }
 }
 function computeOrderFlow() {

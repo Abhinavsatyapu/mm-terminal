@@ -35,12 +35,24 @@ async function yahoo(sym, range, interval) {
 }
 const bsGamma = (S, K, T, iv) => { if (!(S > 0 && K > 0 && T > 0 && iv > 0)) return 0; const d1 = (Math.log(S / K) + (0.04 + iv * iv / 2) * T) / (iv * Math.sqrt(T)); return Math.exp(-d1 * d1 / 2) / Math.sqrt(2 * Math.PI) / (S * iv * Math.sqrt(T)); };
 
+async function cboeChain(t) { // Cboe delayed quotes: full chain incl. greeks, ~15 min delayed, CDN (works from GitHub runners)
+  const r = await fetch(`https://cdn.cboe.com/api/global/delayed_quotes/options/${t}.json`, { headers: UA, signal: AbortSignal.timeout(20000) });
+  if (!r.ok) throw new Error("Cboe HTTP " + r.status); const j = await r.json(), d = j.data || {}; const S = +d.current_price || +d.close; if (!(S > 0)) throw new Error("Cboe: no price");
+  const lim = Date.now() + 45 * 864e5, legs = [];
+  for (const o of d.options || []) { const m = /^([A-Z.]+?)(\d{6})([CP])(\d{8})$/.exec(o.option || ""); if (!m) continue;
+    const expIso = `20${m[2].slice(0, 2)}-${m[2].slice(2, 4)}-${m[2].slice(4, 6)}`, exp = Date.parse(expIso + "T21:00:00Z"); if (exp > lim || exp < Date.now()) continue;
+    const bid = +o.bid || 0, ask = +o.ask || 0; legs.push({ cp: m[3], K: +m[4] / 1000, exp, expIso, oi: +o.open_interest || 0, vol: +o.volume || 0, bid, ask, mid: bid > 0 && ask >= bid ? (bid + ask) / 2 : +o.last_trade_price || 0, iv: +o.iv || null }); }
+  if (legs.length < 20) throw new Error("Cboe: chain too small (" + legs.length + ")");
+  return { spot: S, source: "Cboe delayed quotes (~15 min) · full chain ≤45d", legs };
+}
+const withTimeout = (p, ms, what) => Promise.race([p, new Promise((_, rj) => setTimeout(() => rj(new Error(what + " timeout " + ms / 1000 + "s")), ms))]);
 async function chainOf(t) {
+  try { return await cboeChain(t); } catch (e0) { console.log(t, "cboe:", e0.message); }
   try {
-    const b = await keyless.optionsBook(t, 45);
+    const b = await withTimeout(keyless.optionsBook(t, 45), 20000, "Nasdaq book");
     return { spot: b.spot, source: b.source, legs: b.legs.map(l => ({ cp: l.cp, K: l.strike, exp: l.exp, expIso: new Date(l.exp).toISOString().slice(0, 10), oi: l.oi || 0, vol: l.vol || 0, bid: l.bid, ask: l.ask, mid: l.bid > 0 && l.ask >= l.bid ? (l.bid + l.ask) / 2 : l.last, iv: l.iv })) };
   } catch (e) {
-    const o = await keyless.options(t); const legs = [];
+    const o = await withTimeout(keyless.options(t), 20000, "Yahoo options"); const legs = [];
     for (const [cp, rows] of [["C", o.calls], ["P", o.puts]]) for (const r of rows || []) legs.push({ cp, K: r.strike, exp: o.expiry, expIso: new Date(o.expiry).toISOString().slice(0, 10), oi: r.oi || 0, vol: r.vol || 0, bid: r.bid, ask: r.ask, mid: r.bid > 0 && r.ask >= r.bid ? (r.bid + r.ask) / 2 : r.last, iv: r.iv });
     return { spot: o.spot, source: (o.source || "Yahoo") + " · nearest expiry only (Nasdaq book failed: " + e.message + ")", legs };
   }
@@ -80,7 +92,9 @@ async function one(t, ctxSpy, now, uw) {
     const cumVol = done.reduce((a, b) => a + b.volume, 0), cumSig = done.reduce((a, b) => a + b.sig, 0), sig15 = done.slice(-15).reduce((a, b) => a + b.sig, 0), vol15 = done.slice(-15).reduce((a, b) => a + b.volume, 0);
     const cumAvg = [...st.slots.entries()].filter(([m]) => l5 && m <= l5.mins).reduce((a, [, s]) => a + s.mean, 0);
     const open = tb.length ? tb[0].open : null, vw = done.length ? M.vwap(done, np.mins) : null;
-    fl = { rvol5: r4(rvol), z5: r4(z), slot: l5 ? l5.mins : null, stack: cumAvg > 0 ? r4(cumVol / cumAvg) : null, cumVol, cumSig, sigRatio: cumVol ? r4(cumSig / cumVol) : null, sig15Ratio: vol15 ? r4(sig15 / vol15) : null,
+    const rowsF = f5.map(x => { const s2 = st.slots.get(x.mins); return { x, rv: s2 && s2.mean > 0 ? x.volume / s2.mean : null }; }); let run = 0;
+    const rows5 = rowsF.map(({ x, rv }) => { run += x.sig; return [x.mins, r4(x.close), x.volume, r4(rv), x.sig, run]; });
+    fl = { hod: done.length ? Math.max(...done.map(b => b.high)) : null, lod: done.length ? Math.min(...done.map(b => b.low)) : null, rows: rows5, rvol5: r4(rvol), z5: r4(z), slot: l5 ? l5.mins : null, stack: cumAvg > 0 ? r4(cumVol / cumAvg) : null, cumVol, cumSig, sigRatio: cumVol ? r4(cumSig / cumVol) : null, sig15Ratio: vol15 ? r4(sig15 / vol15) : null,
       vwap: r4(vw), open, last: done.length ? done[done.length - 1].close : null, pdh: st.pdh, pdl: st.pdl, pdc: st.pdc, gapPct: open && st.pdc ? r4((open / st.pdc - 1) * 100) : null, avgDay: st.avgDay, sessions: st.sessions,
       read: cumSig > 0 && done.length && done[done.length - 1].close > open ? "buyers lifting, price up — demand" : cumSig < 0 && done.length && done[done.length - 1].close < open ? "sellers hitting, price down — supply" : cumSig > 0 ? "buying absorbed — supply resting above" : cumSig < 0 ? "selling absorbed — demand resting below" : "flat",
       fives: f5.slice(-24).map(x => [x.mins, r4(x.close), x.volume, x.sig]) };
@@ -96,12 +110,22 @@ async function one(t, ctxSpy, now, uw) {
   } catch (e) { err = "intraday: " + e.message; }
   const now2 = Date.now();
   const chainOut = chain.legs.filter(o => o.exp > now2 && Math.abs(o.K / S - 1) <= 0.2 && (o.bid > 0 || o.ask > 0)).map(o => [o.cp, o.K, o.expIso, o.bid, o.ask, r4(o.iv), o.oi, o.vol]);
+  // expiries: net dealer $Γ per 1% move, biggest OI strike, ATM IV, 1-σ expected range (portal 'Expiries' table)
+  const expTab = [...new Set(chain.legs.map(o => o.expIso))].sort().slice(0, 8).map(e => { const xs = chain.legs.filter(o => o.expIso === e); const T = Math.max((xs[0].exp - now) / 365 / 864e5, 1 / 365);
+    let net = 0; const byK = new Map(); for (const o of xs) { net += (o.cp === "C" ? 1 : -1) * bsGamma(S, o.K, T, o.iv) * (o.oi || 0) * 100 * S * S * 0.01; const k = byK.get(o.K) || { K: o.K, c: 0, p: 0 }; if (o.cp === "C") k.c += o.oi || 0; else k.p += o.oi || 0; byK.set(o.K, k); }
+    const big = [...byK.values()].sort((a, b) => (b.c + b.p) - (a.c + a.p))[0]; const atm = xs.filter(o => o.iv > 0).sort((a, b) => Math.abs(a.K - S) - Math.abs(b.K - S))[0];
+    const em = atm ? S * atm.iv * Math.sqrt(T) : null; return { exp: e, dte: Math.round(T * 365), net: Math.round(net), strike: big ? { K: big.K, c: big.c, p: big.p, dist: r4((big.K / S - 1) * 100) } : null, atmIv: atm ? r4(atm.iv) : null, lo: em ? r4(S - em) : null, hi: em ? r4(S + em) : null }; });
+  // intraday GEX log (for $Γ-at-spot per interval) + gamma sign by session
+  const glf = path.join(STATE, `gexlog-${today}-${t}.json`); const glog = fs.existsSync(glf) ? JSON.parse(fs.readFileSync(glf, "utf8")) : [];
+  if (gex) { glog.push([np.mins, r4(gex.norm), Math.round(gex.net), terr.callWall, terr.putWall]); fs.writeFileSync(glf, JSON.stringify(glog.slice(-200))); }
+  const gsf = path.join(STATE, `gamma-sessions-${t}.json`); let gs = fs.existsSync(gsf) ? JSON.parse(fs.readFileSync(gsf, "utf8")) : [];
+  if (gex && np.trading) { gs = gs.filter(x => x.day !== today); gs.push({ day: today, norm: r4(gex.norm) }); gs = gs.slice(-20); fs.writeFileSync(gsf, JSON.stringify(gs)); }
   const feat = f => f && { kind: f.kind, lo: f.lo, hi: f.hi, peak: f.peak, size: Math.round(f.size) };
   const out = { symbol: t, at: new Date(now).toISOString(), spot: S, source: chain.source, gex: gex && { norm: r4(gex.norm), net: Math.round(gex.net), call: Math.round(gex.call), put: Math.round(gex.put) },
     map: { terrain: terr.terrain, loc: terr.loc, score: r4(terr.score), flip: r4(terr.flip), callWall: terr.callWall, putWall: terr.putWall, above: feat(terr.above), below: feat(terr.below), aboveDist: r4(terr.aboveDist), belowDist: r4(terr.belowDist), openAir: terr.openAir, features: terr.features.slice(0, 8).map(feat),
       ladder: rows.filter(r => Math.abs(r.K / S - 1) <= 0.12).map(r => [r.K, Math.round(r.net)]) },
     customerFlow: cflow ? { custDelta: r4(cflow.custDelta), custGammaAbove: r4(cflow.custGammaAbove) } : null,
-    iv: M.ivBuckets(chain, now), expiries: M.expiriesOf(chain, now, 6), flow: fl, gai, uwFlow: uw ? (uw._error ? { error: uw._error } : (uw[t] || []).slice(0, 25)) : null, chain: chainOut, error: err };
+    iv: M.ivBuckets(chain, now), expiries: M.expiriesOf(chain, now, 6), expTab, gexLog: glog.slice(-80), gammaSessions: gs, flow: fl, gai, uwFlow: uw ? (uw._error ? { error: uw._error } : (uw[t] || []).slice(0, 25)) : null, chain: chainOut, error: err };
   fs.writeFileSync(path.join(OUT, "feed", t + ".json"), JSON.stringify(out));
   if (bars5c) fs.writeFileSync(path.join(OUT, "feed", t + ".bars5.json"), JSON.stringify({ symbol: t, at: out.at, cols: ["t", "o", "h", "l", "c", "v"], bars: bars5c }));
   // ML history: one feature row per ticker per 15-min slot (small; committed to the main branch)
@@ -111,7 +135,7 @@ async function one(t, ctxSpy, now, uw) {
     const ivf = out.iv && (out.iv.front ?? out.iv.frontIv ?? null);
     fs.appendFileSync(hf, [out.at, S, out.gex?.norm, out.map.score, out.map.terrain, out.map.flip, out.map.callWall, out.map.putWall, typeof ivf === "number" ? r4(ivf) : "", fl?.rvol5, fl?.z5, fl?.sigRatio, fl?.sig15Ratio, fl?.vwap, gai?.up?.verdict, gai?.down?.verdict].map(v => v ?? "").join(",") + "\n");
   }
-  return { symbol: t, spot: S, gex: out.gex?.norm, terrain: out.map.terrain, rvol: fl?.rvol5, gaiUp: gai?.up?.verdict, gaiDown: gai?.down?.verdict, error: err };
+  return { symbol: t, spot: S, z5: fl?.z5, stack: fl?.stack, sig: fl?.cumSig, sigRatio: fl?.sigRatio, dayChg: fl?.open ? r4((S / fl.open - 1) * 100) : null, pdh: fl?.pdh, pdl: fl?.pdl, src: chain.source.split(' ')[0], gex: out.gex?.norm, terrain: out.map.terrain, rvol: fl?.rvol5, gaiUp: gai?.up?.verdict, gaiDown: gai?.down?.verdict, error: err };
 }
 
 async function uwAlerts() { // optional: Unusual Whales flow alerts (the portal uses the same endpoint when UW_API_KEY is set)
