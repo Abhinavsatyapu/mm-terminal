@@ -17,7 +17,7 @@ async function redispatch() { // workflow_dispatch from GITHUB_TOKEN is allowed 
   let lastHist = 0;
   for (;;) {
     const n = nyParts(Date.now()), rth = n.trading && n.mins >= 540 && n.mins <= 965; const started = Date.now();
-    try { await cycle(); publish(); } catch (e) { console.error("cycle failed", e.message); }
+    try { const ix = await cycle(); publish(); if (ix && ix.outlookFroze) { saveHistory(); lastHist = Date.now(); } } catch (e) { console.error("cycle failed", e.message); }
     if (Date.now() - lastHist > 30 * 60e3) { saveHistory(); lastHist = Date.now(); }
     if (process.env.ONCE === "1" || Date.now() - t0 > MAX_MS) break;
     try { const head = execSync(`git ls-remote https://github.com/${process.env.GITHUB_REPOSITORY}.git refs/heads/main`).toString().split(/\s/)[0]; if (head && process.env.GITHUB_SHA && head !== process.env.GITHUB_SHA && /^(engine\/|\.github\/workflows\/)/m.test(execSync(`git fetch -q --depth 2 origin main && git diff --name-only ${process.env.GITHUB_SHA} FETCH_HEAD || true`).toString())) { console.log("newer engine code on main — handing over"); break; } } catch { }

@@ -1,0 +1,153 @@
+// Next-Day Outlook: per-ticker bias for the next session from the whole day's data
+// (options flow, order flow / tape, closing strength, VWAP, patterns, dealer gamma map, pooled daily ML model),
+// expected move from the option chain, key levels for tomorrow. Frozen once per day at 15:45 ET and
+// scored against the real next-day close, so the track record builds up automatically.
+"use strict";
+const fs = require("fs"), path = require("path");
+const Q = require("../src/core.js");
+
+const FREEZE_MIN = 15 * 60 + 45; // 15:45 ET
+const clamp = (x, a = -1, b = 1) => Math.max(a, Math.min(b, x));
+const r4 = x => x == null || !isFinite(x) ? null : Math.round(x * 1e4) / 1e4;
+const fin = Number.isFinite;
+
+/* ---------------- daily history cache (Yahoo 2y daily, once per run per day) ---------------- */
+const DAILY = { day: null, data: new Map(), model: null };
+async function loadDaily(tickers, yahoo, today) {
+  if (DAILY.day !== today) { DAILY.day = today; DAILY.data = new Map(); DAILY.model = null; }
+  const need = ["SPY", ...tickers].filter((t, i, a) => a.indexOf(t) === i && !DAILY.data.has(t));
+  let qi = 0;
+  await Promise.all(Array.from({ length: 6 }, async () => { while (qi < need.length) { const t = need[qi++];
+    try { const b = await yahoo(t, "2y", "1d"); DAILY.data.set(t, b.filter(x => x.open > 0 && x.high > 0 && x.low > 0 && x.close > 0)); } catch { DAILY.data.set(t, null); } } }));
+}
+
+/* features: volatility-normalised so one pooled model works across all tickers */
+const FEATS = ["r1z", "gapz", "intraz", "clv", "rngN", "volR", "r5z", "r20z", "ma20z", "spyR1z", "relz", "dow"];
+function featAt(o, h, l, c, v, prev, i0, spyR1, dowN) { // prev = completed daily bars before this day (oldest→newest)
+  const n = prev.length; if (n < 21) return null;
+  const pc = prev[n - 1].close; const rets = []; for (let k = n - 20; k < n; k++) rets.push(Math.log(prev[k].close / prev[k - 1].close));
+  const sd = Math.sqrt(Q.mean(rets.map(r => r * r))) || 0.02;
+  const atr = Q.mean(prev.slice(-20).map((b, k, a) => (b.high - b.low) / (k ? a[k - 1].close : b.open))) || sd;
+  const vAvg = Q.mean(prev.slice(-20).map(b => b.volume)) || 1; const ma20 = Q.mean(prev.slice(-20).map(b => b.close));
+  const r1 = Math.log(c / pc);
+  return { x: [r1 / sd, Math.log(o / pc) / sd, Math.log(c / o) / sd, h > l ? (c - l) / (h - l) : 0.5, ((h - l) / pc) / atr, v / vAvg,
+    Math.log(c / prev[n - 5].close) / (sd * Math.sqrt(5)), Math.log(c / prev[n - 20].close) / (sd * Math.sqrt(20)), Math.log(c / ma20) / sd,
+    spyR1 != null ? spyR1 / sd : NaN, spyR1 != null ? (r1 - spyR1) / sd : NaN, dowN], sd };
+}
+function trainDaily(tickers, today) {
+  const spy = DAILY.data.get("SPY") || []; const spyR = new Map(); spy.forEach((b, k) => { if (k) spyR.set(b.day, Math.log(b.close / spy[k - 1].close)); });
+  const S = [];
+  for (const t of tickers) { const B = (DAILY.data.get(t) || []).filter(b => b.day < today); if (B.length < 60) continue;
+    for (let i = 21; i < B.length - 1; i++) { const b = B[i]; const f = featAt(b.open, b.high, b.low, b.close, b.volume, B.slice(0, i), i, spyR.get(b.day) ?? null, new Date(b.day + "T12:00:00Z").getUTCDay());
+      if (!f) continue; S.push({ day: b.day, x: f.x, y: B[i + 1].close > b.close ? 1 : 0 }); } }
+  if (S.length < 2000) return { error: "not enough daily history (" + S.length + " samples)" };
+  S.sort((a, b) => a.day < b.day ? -1 : 1); const cut = S[Math.floor(S.length * 0.8)].day;
+  const tr = S.filter(s => s.day < cut), te = S.filter(s => s.day >= cut);
+  const opt = { loss: "logistic", nTrees: 60, depth: 3, lr: 0.05, minLeaf: 200, subsample: 0.7, nBins: 16, seed: 9 };
+  const m1 = Q.gbmFit(tr.map(s => s.x), tr.map(s => s.y), opt);
+  const p = te.map(s => m1.predict(s.x)), y = te.map(s => s.y); const base = Q.mean(tr.map(s => s.y));
+  const brier = Q.mean(p.map((v, k) => (v - y[k]) ** 2)), brier0 = Q.mean(y.map(v => (base - v) ** 2));
+  const hit = Q.mean(p.map((v, k) => ((v > 0.5) === !!y[k]) ? 1 : 0));
+  const model = Q.gbmFit(S.map(s => s.x), S.map(s => s.y), opt); // refit on everything for live predictions
+  const imp = FEATS.map((f, j) => [f, r4(model.importance[j])]).sort((a, b) => b[1] - a[1]);
+  return { model, n: S.length, nTest: te.length, testFrom: cut, auc: r4(Q.auc(p, y)), skill: r4(1 - brier / brier0), hit: r4(hit), base: r4(Q.mean(y)), importance: imp.slice(0, 6) };
+}
+
+/* ---------------- per-ticker outlook ---------------- */
+const engineBars = rows => (rows || []).map((r, i) => ({ mins: r[0], c: r[1], v: r[2], rvol: r[3], sig: r[4], h: r[6] ?? r[1], l: r[7] ?? r[1], o: r[8] ?? (rows[i - 1] ? rows[i - 1][1] : r[1]) }));
+function tradingDaysUntil(fromDay, toDay) { let n = 0; const d = new Date(fromDay + "T12:00:00Z"), e = new Date(toDay + "T12:00:00Z"); while (d < e) { d.setUTCDate(d.getUTCDate() + 1); const w = d.getUTCDay(); if (w && w < 6) n++; } return n; }
+function nextTradingDay(day) { const d = new Date(day + "T12:00:00Z"); do d.setUTCDate(d.getUTCDate() + 1); while (!(d.getUTCDay() % 6)); return d.toISOString().slice(0, 10); }
+
+function expectedMove(out, today) {
+  const S = out.spot, ch = (out.chain || []).filter(r => r[2] > today); if (!ch.length) return null;
+  const exp = ch.map(r => r[2]).sort()[0]; const days = Math.max(1, tradingDaysUntil(today, exp));
+  const rows = ch.filter(r => r[2] === exp); const Ks = [...new Set(rows.map(r => r[1]))].sort((a, b) => Math.abs(a - S) - Math.abs(b - S));
+  let straddle = null, K = null;
+  for (const k of Ks.slice(0, 3)) { const c = rows.find(r => r[0] === "C" && r[1] === k), p = rows.find(r => r[0] === "P" && r[1] === k);
+    const mid = r => r && r[3] > 0 && r[4] >= r[3] ? (r[3] + r[4]) / 2 : null; if (mid(c) != null && mid(p) != null) { straddle = mid(c) + mid(p) - Math.abs(S - k) * 0.5; K = k; break; } }
+  const atm = rows.filter(r => r[5] > 0).sort((a, b) => Math.abs(a[1] - S) - Math.abs(b[1] - S)).slice(0, 2); const iv = atm.length ? Q.mean(atm.map(r => r[5])) : null;
+  const sdStr = straddle ? straddle / 0.8 / Math.sqrt(days) : null, sdIv = iv ? S * iv / Math.sqrt(252) : null;
+  const sd = sdStr ?? sdIv; if (!sd) return null;
+  const move = sd * 0.8; // average absolute move (≈ straddle per day); 1σ = move / 0.8
+  return { move: r4(move), movePct: r4(move / S * 100), sd: r4(sd), pct: r4(sd / S * 100), lo1: r4(S - sd), hi1: r4(S + sd), lo80: r4(S - 1.2816 * sd), hi80: r4(S + 1.2816 * sd), exp, days, straddle: r4(straddle), K, iv: r4(iv), src: sdStr ? "ATM straddle" : "ATM IV" };
+}
+
+function build(out, ctx) {
+  const fl = out.flow || {}, S = out.spot, rows = fl.rows || []; if (!rows.length || !fl.open) return null;
+  const D = []; const add = (k, name, v, w, text) => { if (v != null && fin(v)) D.push({ k, name, v: r4(clamp(v)), w, text }); };
+  const usd = x => (x < 0 ? "−$" : "+$") + Math.abs(x).toLocaleString("en-US", { maximumFractionDigits: 0 });
+  const of = out.optFlow?.day; // 1 options flow (whole day)
+  if (of && of.n > 3) { const gross = of.callAsk + of.callBid + of.putAsk + of.putBid; if (gross > 5e4) add("opt", "Options flow (day)", of.net / gross * 2, 20, `net ${of.net >= 0 ? "bullish" : "bearish"} premium ${usd(of.net)} — calls bought ${usd(of.callAsk).slice(1)}, puts bought ${usd(of.putAsk).slice(1)}`); }
+  if (fl.sigRatio != null) add("tape", "Order flow (day tape)", fl.sigRatio * 3, 15, `signed volume ${(fl.sigRatio * 100).toFixed(1)}% of day volume (${fl.sigRatio >= 0 ? "buyers" : "sellers"} in control)`);
+  const last12 = rows.slice(-12); const lv = last12.reduce((a, r) => a + r[2], 0), ls = last12.reduce((a, r) => a + r[4], 0);
+  if (lv > 0) add("lasthr", "Last-hour tape", ls / lv * 3, 8, `last hour signed flow ${(ls / lv * 100).toFixed(1)}% of volume`);
+  if (fl.hod > fl.lod) { const clv = (S - fl.lod) / (fl.hod - fl.lod); add("close", "Closing strength", 2 * clv - 1, 15, `price at ${(clv * 100).toFixed(0)}% of today's range (${fl.lod.toFixed(2)} – ${fl.hod.toFixed(2)})`); }
+  if (fl.vwap && fl.hod > fl.lod) add("vwap", "vs VWAP", (S - fl.vwap) / ((fl.hod - fl.lod) / 2), 10, `${S >= fl.vwap ? "above" : "below"} VWAP ${fl.vwap.toFixed(2)} by ${((S / fl.vwap - 1) * 100).toFixed(2)}%`);
+  const dayRet = fl.pdc ? S / fl.pdc - 1 : null;
+  if (dayRet != null && ctx.spyRet != null && out.symbol !== "SPY") add("rel", "vs SPY", (dayRet - ctx.spyRet) / 0.02, 6, `${((dayRet - ctx.spyRet) * 100).toFixed(2)}% vs SPY today`);
+  const ev = Q.detectPatterns(engineBars(rows), { pdh: fl.pdh, pdl: fl.pdl, vwap: fl.vwap }); const late = ev.filter(e => e.mins >= (rows[rows.length - 1][0] - 120));
+  if (late.length) { const net = late.reduce((a, e) => a + e.bias * e.strength, 0); add("pat", "Patterns (last 2h)", net / 1.5, 10, late.slice(-3).map(e => `${e.name}`).join(" · ")); }
+  const g = out.gex?.norm, m = out.map || {};
+  if (g != null) { let v = 0; const bits = [];
+    if (g <= -0.1 && dayRet != null) { v += Math.sign(dayRet) * 0.6; bits.push(`negative gamma (${g.toFixed(2)}) — moves tend to extend`); }
+    else if (g >= 0.1) { if (m.flip && S > m.flip) { v += 0.3; bits.push(`positive gamma (${g.toFixed(2)}), above flip ${m.flip.toFixed(2)} — supported`); } else if (m.flip) { v -= 0.2; bits.push(`positive gamma, below flip ${m.flip.toFixed(2)} — pinned under`); } }
+    else bits.push(`gamma neutral (${g.toFixed(2)}) — pin / chop likely`);
+    if (m.callWall && Math.abs(S / m.callWall - 1) < 0.006) { v -= 0.35; bits.push(`at call wall ${m.callWall}`); }
+    if (m.putWall && Math.abs(S / m.putWall - 1) < 0.006) { v += 0.35; bits.push(`at put wall ${m.putWall}`); }
+    add("gamma", "Dealer gamma / walls", v, 10, bits.join("; ")); }
+  const ml = ctx.ml?.[out.symbol]; const mi = ctx.mlInfo;
+  if (ml != null && mi && !mi.error) { const gate = mi.auc >= 0.53 ? 1 : mi.auc >= 0.51 ? 0.5 : 0; if (gate) add("ml", "ML daily model", (ml - 0.5) * 4, 10 * gate, `P(up tomorrow) ${(ml * 100).toFixed(0)}% (pooled model, test AUC ${mi.auc})`); }
+  const W = D.reduce((a, d) => a + d.w, 0) || 1; const score = Math.round(D.reduce((a, d) => a + d.w * d.v, 0) / W * 100);
+  const agree = D.filter(d => Math.sign(d.v) === Math.sign(score) && Math.abs(d.v) > 0.1).length;
+  const label = score >= 45 ? "STRONG BULLISH" : score >= 20 ? "BULLISH" : score <= -45 ? "STRONG BEARISH" : score <= -20 ? "BEARISH" : "NEUTRAL";
+  const conf = Math.abs(score) >= 45 && agree >= 5 ? "High" : Math.abs(score) >= 25 && agree >= 4 ? "Medium" : "Low";
+  const em = expectedMove(out, ctx.today);
+  const B = (DAILY.data.get(out.symbol) || []).filter(b => b.day < ctx.today); const ar = []; for (let k = Math.max(1, B.length - 20); k < B.length; k++) ar.push(Math.abs(B[k].close / B[k - 1].close - 1) * 100);
+  const levels = [["Put wall", m.putWall], ["Call wall", m.callWall], ["Gamma flip", m.flip], ["Today high (PDH tmrw)", fl.hod], ["Today low (PDL tmrw)", fl.lod], ["VWAP", fl.vwap], ["Prev close", fl.pdc],
+    m.above && ["Next " + (m.above.kind === "CREST" ? "resistance" : "magnet") + " above", m.above.peak], m.below && ["Next " + (m.below.kind === "CREST" ? "support" : "magnet") + " below", m.below.peak]].filter(x => x && fin(x[1])).map(([n, v]) => [n, r4(v)]);
+  return { t: out.symbol, spot: r4(S), dayChg: r4(dayRet != null ? dayRet * 100 : null), label, score, conf, agree, nDrivers: D.length, drivers: D.sort((a, b) => Math.abs(b.v * b.w) - Math.abs(a.v * a.w)),
+    em, histMedAbs: ar.length ? r4(Q.quantileSorted([...ar].sort((a, b) => a - b), 0.5)) : null, pUp: ml != null ? r4(ml) : null, gex: g ?? null, terrain: m.terrain || null, loc: m.loc || null,
+    rvolDay: fl.stack ?? null, levels, patterns: late.slice(-4).map(e => ({ name: e.name, bias: e.bias, mins: e.mins, s: r4(e.strength) })) };
+}
+
+/* ---------------- orchestration: live file, 15:45 freeze, outcomes, stats ---------------- */
+async function run({ outs, tickers, yahoo, np, OUT, HIST }) {
+  const today = np.day, dir = path.join(HIST, "outlook"); fs.mkdirSync(dir, { recursive: true });
+  let froze = false;
+  try { await loadDaily(tickers, yahoo, today); } catch { }
+  if (!DAILY.model) { try { DAILY.model = trainDaily(tickers, today); } catch (e) { DAILY.model = { error: e.message }; } }
+  const mi = DAILY.model; const mlInfo = mi && !mi.error ? { n: mi.n, nTest: mi.nTest, testFrom: mi.testFrom, auc: mi.auc, skill: mi.skill, hit: mi.hit, base: mi.base, importance: mi.importance } : { error: mi?.error || "no model" };
+  // live: only once the session has run long enough to say something (≥ 11:00 ET)
+  if (np.trading && np.mins >= 660) {
+    const spyOut = outs.get("SPY"); const spyRet = spyOut?.flow?.pdc ? spyOut.spot / spyOut.flow.pdc - 1 : null;
+    const spyD = DAILY.data.get("SPY") || []; const spyPrev = spyD.filter(b => b.day < today); const spyR1 = spyRet != null ? Math.log(1 + spyRet) : null;
+    const ml = {};
+    if (mi?.model) for (const [t, o] of outs) { const B = (DAILY.data.get(t) || []).filter(b => b.day < today), fl = o.flow || {};
+      if (!fl.open || !fl.hod || B.length < 21) continue; const f = featAt(fl.open, fl.hod, fl.lod, o.spot, (fl.stack || 1) * Q.mean(B.slice(-20).map(b => b.volume)), B, 0, spyR1, new Date(today + "T12:00:00Z").getUTCDay());
+      if (f) ml[t] = mi.model.predict(f.x); }
+    const ctx = { today, spyRet, ml, mlInfo };
+    const items = []; for (const t of tickers) { const o = outs.get(t); if (!o) continue; try { const it = build(o, ctx); if (it) items.push(it); } catch (e) { } }
+    const live = { at: new Date().toISOString(), forDay: today, nextDay: nextTradingDay(today), final: false, freezeAt: "15:45 ET", ml: mlInfo, items };
+    fs.writeFileSync(path.join(OUT, "feed", "outlook.json"), JSON.stringify(live));
+    if (np.mins >= FREEZE_MIN && np.mins < 965 && !fs.existsSync(path.join(dir, today + ".json"))) {
+      fs.writeFileSync(path.join(dir, today + ".json"), JSON.stringify({ ...live, final: true, frozenAt: live.at })); froze = true; }
+  }
+  // outcomes: score every frozen day against the next trading day's close
+  const files = fs.readdirSync(dir).filter(f => /^\d{4}-\d{2}-\d{2}\.json$/.test(f)).sort(); const summary = [];
+  for (const f of files) { const fp = path.join(dir, f); let snap; try { snap = JSON.parse(fs.readFileSync(fp, "utf8")); } catch { continue; }
+    if (!snap.scored) { let changed = false, all = true;
+      for (const it of snap.items) { if (it.outcome) continue; const B = DAILY.data.get(it.t); const i0 = B ? B.findIndex(b => b.day === snap.forDay) : -1;
+        if (!B || i0 < 0 || !B[i0 + 1] || B[i0 + 1].day === today && np.mins < 965) { all = false; continue; }
+        const c0 = B[i0].close, c1 = B[i0 + 1].close, ret = (c1 / c0 - 1) * 100; const dir0 = it.score >= 20 ? 1 : it.score <= -20 ? -1 : 0;
+        it.outcome = { day: B[i0 + 1].day, close0: r4(c0), close1: r4(c1), ret: r4(ret), hit: dir0 ? (Math.sign(ret) === dir0) : null, inRange: it.em ? Math.abs(c1 - c0) <= it.em.sd : null }; changed = true; }
+      if (all) snap.scored = true; if (changed || all) fs.writeFileSync(fp, JSON.stringify(snap)); }
+    const sc = snap.items.filter(i => i.outcome); const dirn = sc.filter(i => i.outcome.hit != null);
+    summary.push({ day: snap.forDay, next: snap.nextDay, n: snap.items.length, scored: sc.length, calls: dirn.length, hits: dirn.filter(i => i.outcome.hit).length,
+      bull: snap.items.filter(i => i.score >= 20).length, bear: snap.items.filter(i => i.score <= -20).length, inRange: sc.filter(i => i.outcome.inRange).length,
+      strongCalls: dirn.filter(i => Math.abs(i.score) >= 45).length, strongHits: dirn.filter(i => Math.abs(i.score) >= 45 && i.outcome.hit).length }); }
+  const tot = summary.reduce((a, s) => ({ calls: a.calls + s.calls, hits: a.hits + s.hits, scored: a.scored + s.scored, inRange: a.inRange + s.inRange, strongCalls: a.strongCalls + s.strongCalls, strongHits: a.strongHits + s.strongHits }), { calls: 0, hits: 0, scored: 0, inRange: 0, strongCalls: 0, strongHits: 0 });
+  fs.writeFileSync(path.join(OUT, "feed", "outlook-stats.json"), JSON.stringify({ at: new Date().toISOString(), total: tot, days: summary.slice(-40).reverse(), ml: mlInfo }));
+  if (files.length) fs.copyFileSync(path.join(dir, files[files.length - 1]), path.join(OUT, "feed", "outlook-final.json"));
+  return { froze };
+}
+module.exports = { run, build, expectedMove, trainDaily, featAt, DAILY, nextTradingDay };

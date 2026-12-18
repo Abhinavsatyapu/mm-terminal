@@ -20,7 +20,7 @@ button.pri{background:#3a2a00;border-color:var(--ac);color:var(--ac)}button.dng{
 nav{display:flex;gap:2px;overflow-x:auto;background:#05070a;border-bottom:1px solid var(--ln);padding:0 6px;position:sticky;top:var(--hh,52px);z-index:19;scrollbar-width:none}
 nav button{background:none;border:0;border-bottom:2px solid transparent;border-radius:0;color:var(--mu);padding:8px 10px;white-space:nowrap}
 nav button.on{color:var(--ac);border-bottom-color:var(--ac)}
-#wrap{display:grid;grid-template-columns:290px 1fr;gap:8px;padding:8px}
+#wrap{display:grid;grid-template-columns:290px 1fr;gap:8px;padding:8px}body.wide #wrap{grid-template-columns:1fr}body.wide #side{display:none}
 @media(max-width:1000px){#wrap{grid-template-columns:1fr}#side{order:2}}
 aside,.panel{background:var(--p1);border:1px solid var(--ln);border-radius:6px}
 aside{padding:8px;align-self:start;position:sticky;top:100px;max-height:calc(100vh - 110px);overflow:auto}

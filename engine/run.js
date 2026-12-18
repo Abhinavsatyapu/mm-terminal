@@ -7,6 +7,8 @@ const fs = require("fs"), path = require("path");
 const keyless = require("./vendor/keyless");
 const M = require("./vendor/terrain-math");
 const { nyParts } = require("./vendor/simbroker");
+const outlook = require("./outlook");
+const OUTS = new Map();
 
 const OUT = process.env.OUT_DIR || path.join(__dirname, "..", "out");
 const HIST = process.env.HIST_DIR || path.join(__dirname, "..", "history");
@@ -28,7 +30,7 @@ async function yahoo(sym, range, interval) {
       if (!res || !res.timestamp) throw new Error("Yahoo empty " + sym + " " + interval);
       const q = res.indicators.quote[0];
       return res.timestamp.map((t, k) => { const p = nyParts(t * 1000); return { t: t * 1000, day: p.day, mins: p.mins, open: q.open[k], high: q.high[k], low: q.low[k], close: q.close[k], volume: q.volume[k] || 0 }; })
-        .filter(b => b.close > 0 && b.mins >= 570 && b.mins < 960);
+        .filter(b => b.close > 0 && (interval === "1d" || (b.mins >= 570 && b.mins < 960)));
     } catch (e) { last = e; }
   }
   throw last;
@@ -165,7 +167,7 @@ async function one(t, ctxSpy, now, uw) {
       ladder: rows.filter(r => Math.abs(r.K / S - 1) <= 0.12).map(r => [r.K, Math.round(r.net)]) },
     customerFlow: cflow ? { custDelta: r4(cflow.custDelta), custGammaAbove: r4(cflow.custGammaAbove) } : null,
     iv: M.ivBuckets(chain, now), expiries: M.expiriesOf(chain, now, 6), expTab, gexLog: glog.slice(-80), gammaSessions: gs, optFlow, flow: fl, gai, uwFlow: uw ? (uw._error ? { error: uw._error } : (uw[t] || []).slice(0, 25)) : null, chain: chainOut, error: err };
-  fs.writeFileSync(path.join(OUT, "feed", t + ".json"), JSON.stringify(out));
+  fs.writeFileSync(path.join(OUT, "feed", t + ".json"), JSON.stringify(out)); OUTS.set(t, out);
   try { const months = fs.existsSync(HIST) ? fs.readdirSync(HIST).filter(m => /^\d{4}-\d{2}$/.test(m)).sort().slice(-3) : []; const lines = [];
     for (const m of months) { const hf2 = path.join(HIST, m, t + ".csv"); if (fs.existsSync(hf2)) { const L = fs.readFileSync(hf2, "utf8").trim().split("\n"); lines.push(...(lines.length ? L.slice(1) : L)); } }
     if (lines.length > 1) fs.writeFileSync(path.join(OUT, "feed", t + ".hist.json"), JSON.stringify({ symbol: t, cols: lines[0].split(","), rows: lines.slice(1).slice(-60 * 26).map(l => l.split(",")) })); } catch { }
@@ -197,6 +199,7 @@ async function cycle() {
     try { rows.push(await Promise.race([one(t, spyAt, now, uw), new Promise((_, rj) => setTimeout(() => rj(new Error("ticker timeout " + CAP / 1000 + "s")), CAP))])); } catch (e) { errors[t] = e.message; } } }));
   rows.sort((a, b) => TICKERS.indexOf(a.symbol) - TICKERS.indexOf(b.symbol));
   const idx = { at: new Date().toISOString(), session: nyParts(now), spy, tickers: rows, errors, sources: keyless.sources ? keyless.sources() : null };
+  try { const t1 = Date.now(); const o = await outlook.run({ outs: OUTS, tickers: TICKERS, yahoo, np: nyParts(now), OUT, HIST }); idx.outlookFroze = o.froze; console.log(`outlook ${Date.now() - t1}ms${o.froze ? " — FROZEN 15:45 snapshot" : ""}`); } catch (e) { console.error("outlook failed", e.message); }
   fs.writeFileSync(path.join(OUT, "feed", "index.json"), JSON.stringify(idx));
   console.log(`${idx.at} ${rows.length}/${TICKERS.length} ok, ${Object.keys(errors).length} errors`, Object.entries(errors).slice(0, 5));
   return idx;

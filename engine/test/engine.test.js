@@ -12,7 +12,11 @@ function nasdaq() { const rows = []; for (const e of exps) { rows.push({ expiryg
     rows.push({ strike: String(K), expiryDate: `${mon[e.getUTCMonth()].slice(0,3)} ${e.getUTCDate()}`, c_Openinterest: String(Math.round(coi)), c_Volume: '120', c_Bid: (c * 0.98).toFixed(2), c_Ask: (c * 1.02 + 0.01).toFixed(2), c_Last: c.toFixed(2),
       p_Openinterest: String(Math.round(poi)), p_Volume: '90', p_Bid: (p * 0.98).toFixed(2), p_Ask: (p * 1.02 + 0.01).toFixed(2), p_Last: p.toFixed(2) }); } }
   return { data: { lastTrade: `LAST TRADE: $${S} (AS OF ...)`, table: { rows } } }; }
-function yahoo(interval, range) { const ts = [], o = [], h = [], l = [], c = [], v = []; const step = interval === '5m' ? 300 : 60; const days = range === '60d' ? 40 : 1;
+function yahooDaily() { const ts = [], o = [], h = [], l = [], c = [], v = []; let px = 100; const seen = new Set();
+  for (let d = 730; d >= 0; d--) { const base = now - d * 864e5; const p = nyParts(base); if (!p.trading || seen.has(p.day)) continue; seen.add(p.day); const r = (Math.random() - 0.49) * 0.04, nx = px * (1 + r);
+    ts.push(Math.floor((base - (p.mins - 570) * 60e3) / 1000)); o.push(px); c.push(nx); h.push(Math.max(px, nx) * 1.01); l.push(Math.min(px, nx) * 0.99); v.push(Math.round(1e6 * (1 + Math.random()))); px = nx; }
+  return { chart: { result: [{ timestamp: ts, indicators: { quote: [{ open: o, high: h, low: l, close: c, volume: v }] } }] } }; }
+function yahoo(interval, range) { if (interval === '1d') return yahooDaily(); const ts = [], o = [], h = [], l = [], c = [], v = []; const step = interval === '5m' ? 300 : 60; const days = range === '60d' ? 40 : 1;
   const today = nyParts(now).day; let px = 130;
   for (let d = days - 1; d >= 0; d--) { const base = now - d * 864e5; const p = nyParts(base); if (!p.trading && d) continue;
     const dayStart = base - (p.mins - 570) * 60e3; const end = d === 0 ? Math.min(base, dayStart + 390 * 60e3) : dayStart + 390 * 60e3;
@@ -44,6 +48,18 @@ global.fetch = async (url) => { const u0 = String(url);
   assert(f.expiries && f.expiries.length >= 1);
   if (nyParts(now).trading && nyParts(now).mins > 580 && nyParts(now).mins < 960) { assert(f.flow && f.flow.rvol5 > 0, 'rvol ' + JSON.stringify(f.flow)); assert(f.gai && f.gai.up && f.gai.down); }
   assert(fs.existsSync(tmp + '/out/feed/NVDA.bars5.json'));
+  // next-day outlook: stats always; live + freeze + outcome scoring via a forced 15:50 ET run
+  assert(fs.existsSync(tmp + '/out/feed/outlook-stats.json'), 'outlook-stats');
+  const OL = require('../outlook.js'); const np0 = nyParts(now); const outs = new Map([['NVDA', f]]);
+  if (f.flow && f.flow.rows && f.flow.rows.length) {
+    const fakeNp = { ...np0, trading: true, mins: 950 }; const hist = tmp + '/history'; const prevDay = OL.DAILY.data.get('NVDA').filter(b => b.day < np0.day).slice(-2)[0].day;
+    fs.mkdirSync(hist + '/outlook', { recursive: true }); fs.writeFileSync(hist + '/outlook/' + prevDay + '.json', JSON.stringify({ forDay: prevDay, nextDay: 'x', final: true, items: [{ t: 'NVDA', score: 30, em: { sd: 1 } }] }));
+    const r = await OL.run({ outs, tickers: ['NVDA'], yahoo: async (s, rg, iv) => { throw new Error('cached'); }, np: fakeNp, OUT: tmp + '/out', HIST: hist });
+    assert(r.froze, 'froze at 15:50'); const fr = JSON.parse(fs.readFileSync(hist + '/outlook/' + np0.day + '.json')); const it = fr.items[0];
+    assert(it && it.t === 'NVDA' && Number.isFinite(it.score) && it.drivers.length >= 4 && it.em && it.em.sd > 0 && it.levels.length >= 4, 'outlook item ' + JSON.stringify(it).slice(0, 400));
+    const st = JSON.parse(fs.readFileSync(tmp + '/out/feed/outlook-stats.json')); assert(st.total.scored >= 1 && st.days.length >= 2, 'outcome scored ' + JSON.stringify(st.total));
+    assert(fs.existsSync(tmp + '/out/feed/outlook-final.json'));
+    console.log('outlook OK:', it.label, it.score, it.conf, 'em ±' + it.em.sd, it.em.src, 'ML', JSON.stringify(st.ml).slice(0, 160)); }
   assert(f.source.startsWith(process.env.YMODE === 'cboe' ? 'Cboe' : 'Yahoo'), 'source: ' + f.source); assert(f.chain.length > 100, 'multi-expiry chain ' + f.chain.length); assert(f.expTab.length >= 2 && f.expTab[0].net > 0 && f.expTab[0].lo < S && f.expTab[0].hi > S, JSON.stringify(f.expTab[0])); assert(f.gexLog.length >= 1); if (process.env.YMODE !== 'cboe') { assert(f.optFlow && !f.optFlow.warming && f.optFlow.cycle.callAsk > 0 && f.optFlow.cycle.net > 0, JSON.stringify(f.optFlow && f.optFlow.cycle)); console.log('optflow', JSON.stringify(f.optFlow.cycle), JSON.stringify(f.optFlow.top[0])); }
   console.log('engine OK:', JSON.stringify({ gex: f.gex.norm, terrain: f.map.terrain, flip: f.map.flip, cw: f.map.callWall, pw: f.map.putWall, rvol: f.flow && f.flow.rvol5, gaiUp: f.gai && f.gai.up.verdict, src: f.source, contracts: f.chain.length, iv: f.iv }));
 })().catch(e => { console.error('FAIL', e); process.exit(1); });

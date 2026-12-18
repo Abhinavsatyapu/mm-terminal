@@ -1,5 +1,5 @@
 /* ===== APP PART 4: rendering, charts, init ===== */
-const TABS = [['gex', 'GEX Board'], ['live', 'Live Ticker'], ['plan', 'AI Grid Plan'], ['mon', 'Grid Monitor'], ['cmd', 'Command'], ['mkt', 'Market & Order Flow'], ['fc', 'AI Price Range'], ['grid', 'Grid & Simulator'], ['rec', 'AI Recommendation'], ['opt', 'Options Flow'], ['hedge', 'Hedge Optimiser'],
+const TABS = [['outlook', 'Next-Day Outlook'], ['gex', 'GEX Board'], ['live', 'Live Ticker'], ['plan', 'AI Grid Plan'], ['mon', 'Grid Monitor'], ['cmd', 'Command'], ['mkt', 'Market & Order Flow'], ['fc', 'AI Price Range'], ['grid', 'Grid & Simulator'], ['rec', 'AI Recommendation'], ['opt', 'Options Flow'], ['hedge', 'Hedge Optimiser'],
   ['pnl', 'P&L & Round Trips'], ['risk', 'Risk'], ['intel', 'GAI · MAP · Intelligence'], ['bt', 'Backtest'], ['ml', 'Model Performance'], ['logs', 'Journal & Logs']];
 let ACTIVE = 'gex';
 const panel = (title, body, right = '') => `<section class="panel"><h3>${title}<span>${right}</span></h3><div class="pb">${body}</div></section>`;
@@ -361,8 +361,8 @@ function R_logs() {
 function renderLogs() { const el = $('log'); if (el) el.innerHTML = S.logs.slice(0, 300).map(l => `<span class="${l.lvl === 'err' ? 'dn' : l.lvl === 'warn' ? 'wa' : l.lvl === 'fill' ? 'bl' : 'mu'}">${new Date(l.t).toLocaleTimeString('en-GB')}  ${esc(l.msg)}</span>`).join('\n'); }
 
 /* ---------- render loop ---------- */
-const RENDER = { gex: R_gex, live: R_live, plan: R_plan, mon: R_mon, cmd: R_cmd, mkt: R_mkt, fc: R_fc, grid: R_grid, rec: R_rec, opt: R_opt, hedge: R_hedge, pnl: R_pnl, risk: R_risk, intel: R_intel, bt: R_bt, ml: R_ml, logs: R_logs };
-const STATIC_TABS = new Set(['hedge', 'intel', 'bt', 'rec', 'grid', 'plan', 'gex']); // re-render less often (have inputs)
+const RENDER = { outlook: R_outlook, gex: R_gex, live: R_live, plan: R_plan, mon: R_mon, cmd: R_cmd, mkt: R_mkt, fc: R_fc, grid: R_grid, rec: R_rec, opt: R_opt, hedge: R_hedge, pnl: R_pnl, risk: R_risk, intel: R_intel, bt: R_bt, ml: R_ml, logs: R_logs };
+const STATIC_TABS = new Set(['outlook', 'hedge', 'intel', 'bt', 'rec', 'grid', 'plan', 'gex']); // re-render less often (have inputs)
 let lastStatic = 0;
 /* on-screen horizontal scroll control (iPad Safari hides native scrollbars): ◀ slider ▶ under any element wider than its box */
 function hbar(el) {
@@ -396,6 +396,7 @@ function renderActive(force = true) {
   if (!force && STATIC_TABS.has(ACTIVE) && Date.now() - lastStatic < 5000) return; lastStatic = Date.now();
   const keep = {}; main.querySelectorAll('input[id],select[id]').forEach(el => keep[el.id] = el.value);
   const sy = window.scrollY; let html; try { html = RENDER[ACTIVE](); } catch (e) { html = `<div class="note e">Render error: ${esc(e.message)}</div>`; console.error(e); }
+  document.body.classList.toggle('wide', ACTIVE === 'outlook');
   main.innerHTML = `<div class="tab on">${html}</div>`; for (const [id, v] of Object.entries(keep)) { const el = $(id); if (el) el.value = v; } window.scrollTo(0, sy);
   if ($('cvPrice')) drawPriceChart('cvPrice', ACTIVE === 'cmd' ? 380 : 320);
   if ($('cvDepth')) drawDepth('cvDepth', 430); if ($('cvHeat')) drawHeat('cvHeat', 430); if ($('cvCum')) drawCumDepth('cvCum', 190);
