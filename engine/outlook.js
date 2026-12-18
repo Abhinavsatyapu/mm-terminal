@@ -58,8 +58,10 @@ const engineBars = rows => (rows || []).map((r, i) => ({ mins: r[0], c: r[1], v:
 function tradingDaysUntil(fromDay, toDay) { let n = 0; const d = new Date(fromDay + "T12:00:00Z"), e = new Date(toDay + "T12:00:00Z"); while (d < e) { d.setUTCDate(d.getUTCDate() + 1); const w = d.getUTCDay(); if (w && w < 6) n++; } return n; }
 function nextTradingDay(day) { const d = new Date(day + "T12:00:00Z"); do d.setUTCDate(d.getUTCDate() + 1); while (!(d.getUTCDay() % 6)); return d.toISOString().slice(0, 10); }
 
-function expectedMove(out, today) {
-  const S = out.spot, ch = (out.chain || []).filter(r => r[2] > today); if (!ch.length) return null;
+function expectedMove(out, today, histPct = null) {
+  const S = out.spot, ch = (out.chain || []).filter(r => r[2] > today);
+  const hist = () => histPct ? (() => { const sd = S * histPct / 100; return { move: r4(sd * 0.8), movePct: r4(histPct * 0.8), sd: r4(sd), pct: r4(histPct), lo1: r4(S - sd), hi1: r4(S + sd), lo80: r4(S - 1.2816 * sd), hi80: r4(S + 1.2816 * sd), exp: null, days: 1, straddle: null, K: null, iv: null, src: "realised 20d vol (no usable options)" }; })() : null;
+  if (!ch.length) return hist();
   const exp = ch.map(r => r[2]).sort()[0]; const days = Math.max(1, tradingDaysUntil(today, exp));
   const rows = ch.filter(r => r[2] === exp); const Ks = [...new Set(rows.map(r => r[1]))].sort((a, b) => Math.abs(a - S) - Math.abs(b - S));
   let straddle = null, K = null;
@@ -67,7 +69,7 @@ function expectedMove(out, today) {
     const mid = r => r && r[3] > 0 && r[4] >= r[3] ? (r[3] + r[4]) / 2 : null; if (mid(c) != null && mid(p) != null) { straddle = mid(c) + mid(p) - Math.abs(S - k) * 0.5; K = k; break; } }
   const atm = rows.filter(r => r[5] > 0).sort((a, b) => Math.abs(a[1] - S) - Math.abs(b[1] - S)).slice(0, 2); const iv = atm.length ? Q.mean(atm.map(r => r[5])) : null;
   const sdStr = straddle ? straddle / 0.8 / Math.sqrt(days) : null, sdIv = iv ? S * iv / Math.sqrt(252) : null;
-  const sd = sdStr ?? sdIv; if (!sd) return null;
+  let sd = sdStr ?? sdIv; if (!sd || (histPct && sd / S * 100 < 0.35 * histPct)) return hist() || (sd ? null : null); // junk quotes / IV → realised vol
   const move = sd * 0.8; // average absolute move (≈ straddle per day); 1σ = move / 0.8
   return { move: r4(move), movePct: r4(move / S * 100), sd: r4(sd), pct: r4(sd / S * 100), lo1: r4(S - sd), hi1: r4(S + sd), lo80: r4(S - 1.2816 * sd), hi80: r4(S + 1.2816 * sd), exp, days, straddle: r4(straddle), K, iv: r4(iv), src: sdStr ? "ATM straddle" : "ATM IV" };
 }
@@ -96,13 +98,13 @@ function build(out, ctx) {
     if (m.putWall && Math.abs(S / m.putWall - 1) < 0.006) { v += 0.35; bits.push(`at put wall ${m.putWall}`); }
     add("gamma", "Dealer gamma / walls", v, 10, bits.join("; ")); }
   const ml = ctx.ml?.[out.symbol]; const mi = ctx.mlInfo;
-  if (ml != null && mi && !mi.error) { const gate = mi.auc >= 0.53 ? 1 : mi.auc >= 0.51 ? 0.5 : 0; if (gate) add("ml", "ML daily model", (ml - 0.5) * 4, 10 * gate, `P(up tomorrow) ${(ml * 100).toFixed(0)}% (pooled model, test AUC ${mi.auc})`); }
+  if (ml != null && mi && !mi.error) { const gate = mi.auc >= 0.55 && mi.skill > 0 ? 1 : mi.auc >= 0.52 && mi.skill > 0 ? 0.5 : 0; if (gate) add("ml", "ML daily model", (ml - 0.5) * 4, 10 * gate, `P(up tomorrow) ${(ml * 100).toFixed(0)}% (pooled model, test AUC ${mi.auc})`); }
   const W = D.reduce((a, d) => a + d.w, 0) || 1; const score = Math.round(D.reduce((a, d) => a + d.w * d.v, 0) / W * 100);
   const agree = D.filter(d => Math.sign(d.v) === Math.sign(score) && Math.abs(d.v) > 0.1).length;
   const label = score >= 45 ? "STRONG BULLISH" : score >= 20 ? "BULLISH" : score <= -45 ? "STRONG BEARISH" : score <= -20 ? "BEARISH" : "NEUTRAL";
   const conf = Math.abs(score) >= 45 && agree >= 5 ? "High" : Math.abs(score) >= 25 && agree >= 4 ? "Medium" : "Low";
-  const em = expectedMove(out, ctx.today);
-  const B = (DAILY.data.get(out.symbol) || []).filter(b => b.day < ctx.today); const ar = []; for (let k = Math.max(1, B.length - 20); k < B.length; k++) ar.push(Math.abs(B[k].close / B[k - 1].close - 1) * 100);
+  const B = (DAILY.data.get(out.symbol) || []).filter(b => b.day < ctx.today); const lr = []; for (let k = Math.max(1, B.length - 20); k < B.length; k++) lr.push(Math.log(B[k].close / B[k - 1].close));
+  const em = expectedMove(out, ctx.today, lr.length >= 10 ? Math.sqrt(Q.mean(lr.map(r => r * r))) * 100 : null); const ar = []; for (let k = Math.max(1, B.length - 20); k < B.length; k++) ar.push(Math.abs(B[k].close / B[k - 1].close - 1) * 100);
   const levels = [["Put wall", m.putWall], ["Call wall", m.callWall], ["Gamma flip", m.flip], ["Today high (PDH tmrw)", fl.hod], ["Today low (PDL tmrw)", fl.lod], ["VWAP", fl.vwap], ["Prev close", fl.pdc],
     m.above && ["Next " + (m.above.kind === "CREST" ? "resistance" : "magnet") + " above", m.above.peak], m.below && ["Next " + (m.below.kind === "CREST" ? "support" : "magnet") + " below", m.below.peak]].filter(x => x && fin(x[1])).map(([n, v]) => [n, r4(v)]);
   return { t: out.symbol, spot: r4(S), dayChg: r4(dayRet != null ? dayRet * 100 : null), label, score, conf, agree, nDrivers: D.length, drivers: D.sort((a, b) => Math.abs(b.v * b.w) - Math.abs(a.v * a.w)),
