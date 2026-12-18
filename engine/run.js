@@ -93,7 +93,7 @@ async function one(t, ctxSpy, now, uw) {
     const cumAvg = [...st.slots.entries()].filter(([m]) => l5 && m <= l5.mins).reduce((a, [, s]) => a + s.mean, 0);
     const open = tb.length ? tb[0].open : null, vw = done.length ? M.vwap(done, np.mins) : null;
     const rowsF = f5.map(x => { const s2 = st.slots.get(x.mins); return { x, rv: s2 && s2.mean > 0 ? x.volume / s2.mean : null }; }); let run = 0;
-    const rows5 = rowsF.map(({ x, rv }) => { run += x.sig; return [x.mins, r4(x.close), x.volume, r4(rv), x.sig, run]; });
+    const rows5 = rowsF.map(({ x, rv }) => { run += x.sig; return [x.mins, r4(x.close), x.volume, r4(rv), x.sig, run, r4(x.high), r4(x.low), r4(x.open)]; });
     fl = { hod: done.length ? Math.max(...done.map(b => b.high)) : null, lod: done.length ? Math.min(...done.map(b => b.low)) : null, rows: rows5, rvol5: r4(rvol), z5: r4(z), slot: l5 ? l5.mins : null, stack: cumAvg > 0 ? r4(cumVol / cumAvg) : null, cumVol, cumSig, sigRatio: cumVol ? r4(cumSig / cumVol) : null, sig15Ratio: vol15 ? r4(sig15 / vol15) : null,
       vwap: r4(vw), open, last: done.length ? done[done.length - 1].close : null, pdh: st.pdh, pdl: st.pdl, pdc: st.pdc, gapPct: open && st.pdc ? r4((open / st.pdc - 1) * 100) : null, avgDay: st.avgDay, sessions: st.sessions,
       read: cumSig > 0 && done.length && done[done.length - 1].close > open ? "buyers lifting, price up — demand" : cumSig < 0 && done.length && done[done.length - 1].close < open ? "sellers hitting, price down — supply" : cumSig > 0 ? "buying absorbed — supply resting above" : cumSig < 0 ? "selling absorbed — demand resting below" : "flat",

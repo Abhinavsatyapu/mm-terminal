@@ -102,7 +102,7 @@ async function fetchChainAV(sym) {
 async function refreshOptions(force = false) {
   if (!OPTCFG.key) { const fc = typeof chainFromFeed === 'function' ? chainFromFeed() : [];
     if (fc.length) { S.opt = { ...S.opt, status: 'live', currency: 'USD', chain: fc, summaryT: Date.parse(S.feed.at), src: 'engine feed — ' + (S.feed.source || 'Nasdaq option book'), note: Q.usSession() !== 'RTH' ? 'US options market closed: quotes are from the last session.' : 'Nasdaq chain ≈15 min delayed (same source as your QuantSignal dashboard).' }; computeOptionsIntel(); return; }
-    S.opt = { ...S.opt, status: 'not connected', chain: [], note: 'Waiting for the engine feed (Nasdaq option chain). Optional: a MarketData.app token or Alpha Vantage premium key in the Options Flow tab for real-time chains.' }; return; }
+    S.opt = { ...S.opt, status: 'not connected', chain: [], note: S.feed && !S.feed.error ? `The engine's last option chain for ${S.sym} was empty (source: ${S.feed.source || '—'}, ${ago(Date.parse(S.feed.at))}). It refreshes every engine cycle (Cboe full chain). Optional: a MarketData.app token or Alpha Vantage premium key below for real-time chains.` : 'Waiting for the engine feed (option chain). Optional: a MarketData.app token or Alpha Vantage premium key below for real-time chains.' }; return; }
   if (!force && S.opt.summaryT && Date.now() - S.opt.summaryT < OPTCFG.refresh * 1000) return;
   try {
     S.opt.status = 'loading'; const res = OPTCFG.provider === 'md' ? await fetchChainMD(S.sym) : await fetchChainAV(S.sym);

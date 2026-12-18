@@ -899,6 +899,68 @@ Q.planScenarios = (plan, { costs, legs = [], pricer = Q.defaultPricer, now = Dat
   });
 };
 
+
+/* =================== ORDER-FLOW PATTERNS (absorption / distribution / Wyckoff events) =================== */
+/* bars: [{t|mins, o,h,l,c, v, sig, rvol?}] oldest→newest. Returns detected events with bias (+1 bullish / −1 bearish). */
+Q.detectPatterns = (bars, { pdh = null, pdl = null, vwap = null, lookback = 12 } = {}) => {
+  const out = []; if (!bars || bars.length < 6) return out;
+  const rng = b => Math.max(1e-9, (b.h ?? b.c) - (b.l ?? b.c));
+  for (let i = 5; i < bars.length; i++) {
+    const b = bars[i], win = bars.slice(Math.max(0, i - lookback), i); const atr = Q.mean(win.map(rng)) || rng(b), vAvg = Q.mean(win.map(x => x.v)) || b.v;
+    const rv = b.rvol ?? (vAvg ? b.v / vAvg : 1), flow = b.v ? b.sig / b.v : 0, dC = b.c - bars[i - 1].c, pos = (b.c - (b.l ?? b.c)) / rng(b);
+    const hiN = Math.max(...win.map(x => x.h ?? x.c)), loN = Math.min(...win.map(x => x.l ?? x.c)); const ev = (name, bias, strength, why) => out.push({ i, t: b.t, mins: b.mins, px: b.c, name, bias, strength: Q.clamp(strength, 0, 1), why });
+    // 1. absorption: heavy one-sided aggression, price does not follow
+    if (rv >= 1.5 && flow <= -0.25 && dC >= -0.25 * atr && pos >= 0.45) ev('Selling absorbed', 1, 0.4 + 0.15 * (rv - 1.5) + Math.abs(flow) * 0.5, `RVOL ${rv.toFixed(1)}× with ${(flow * 100).toFixed(0)}% net selling, but price held (${dC >= 0 ? '+' : ''}${dC.toFixed(2)}) and closed in the upper half — passive buyers absorbing`);
+    if (rv >= 1.5 && flow >= 0.25 && dC <= 0.25 * atr && pos <= 0.55) ev('Buying absorbed', -1, 0.4 + 0.15 * (rv - 1.5) + flow * 0.5, `RVOL ${rv.toFixed(1)}× with +${(flow * 100).toFixed(0)}% net buying, but price stalled and closed in the lower half — passive sellers absorbing`);
+    // 2. upthrust / spring (failed breakout through the recent range or prior-day level)
+    const upLvl = pdh && (b.h ?? b.c) > pdh && hiN < pdh * 1.002 ? pdh : hiN, dnLvl = pdl && (b.l ?? b.c) < pdl && loN > pdl * 0.998 ? pdl : loN;
+    if ((b.h ?? b.c) > upLvl && b.c < upLvl && rv >= 1.2 && pos <= 0.45) ev('Upthrust (failed breakout)', -1, 0.5 + 0.1 * rv, `poked above ${upLvl.toFixed(2)} to ${(b.h ?? b.c).toFixed(2)} on ${rv.toFixed(1)}× volume, closed back below — trapped buyers`);
+    if ((b.l ?? b.c) < dnLvl && b.c > dnLvl && rv >= 1.2 && pos >= 0.55) ev('Spring (failed breakdown)', 1, 0.5 + 0.1 * rv, `dipped below ${dnLvl.toFixed(2)} to ${(b.l ?? b.c).toFixed(2)} on ${rv.toFixed(1)}× volume, closed back above — trapped sellers`);
+    // 3. climax: extreme volume + wide range at an extreme
+    if (rv >= 2.5 && rng(b) >= 1.8 * atr && b.c >= hiN * 0.998 && pos <= 0.6) ev('Buying climax', -1, 0.6, `RVOL ${rv.toFixed(1)}×, range ${(rng(b) / atr).toFixed(1)}× ATR at the highs, close off the top — exhaustion`);
+    if (rv >= 2.5 && rng(b) >= 1.8 * atr && b.c <= loN * 1.002 && pos >= 0.4) ev('Selling climax', 1, 0.6, `RVOL ${rv.toFixed(1)}×, range ${(rng(b) / atr).toFixed(1)}× ATR at the lows, close off the bottom — capitulation`);
+    // 4. effort vs result: big volume, tiny range (churn) at an extreme
+    if (rv >= 2 && rng(b) <= 0.6 * atr) ev(b.c >= hiN * 0.997 ? 'Churn at highs (effort, no result)' : b.c <= loN * 1.003 ? 'Churn at lows (effort, no result)' : 'Churn (effort, no result)', b.c >= hiN * 0.997 ? -1 : b.c <= loN * 1.003 ? 1 : 0, 0.35, `${rv.toFixed(1)}× volume on a ${(rng(b) / atr).toFixed(1)}× ATR range bar`);
+    // 5. initiative: breakout with volume and tape in the same direction
+    if (b.c > hiN && rv >= 1.5 && flow >= 0.15 && pos >= 0.6) ev('Initiative buying (breakout)', 1, 0.4 + flow, `closed above ${hiN.toFixed(2)} on ${rv.toFixed(1)}× volume, tape +${(flow * 100).toFixed(0)}%`);
+    if (b.c < loN && rv >= 1.5 && flow <= -0.15 && pos <= 0.4) ev('Initiative selling (breakdown)', -1, 0.4 - flow, `closed below ${loN.toFixed(2)} on ${rv.toFixed(1)}× volume, tape ${(flow * 100).toFixed(0)}%`);
+  }
+  // 6. distribution / accumulation: price at highs (lows) while cumulative delta diverges over the last ~6 bars
+  const n = bars.length, w = bars.slice(-8); if (w.length >= 6) {
+    let cum = 0; const cd = w.map(x => (cum += x.sig)); const pxUp = w[w.length - 1].c >= Math.max(...w.slice(0, -1).map(x => x.c)) * 0.998, pxDn = w[w.length - 1].c <= Math.min(...w.slice(0, -1).map(x => x.c)) * 1.002;
+    const cdSlope = (cd[cd.length - 1] - cd[0]) / (Q.sum(w.map(x => x.v)) || 1), vUp = Q.mean(w.slice(-3).map(x => x.v)) >= Q.mean(w.slice(0, 3).map(x => x.v));
+    if (pxUp && cdSlope < -0.08) out.push({ i: n - 1, t: bars[n - 1].t, mins: bars[n - 1].mins, px: bars[n - 1].c, name: 'Distribution (bearish delta divergence)', bias: -1, strength: Q.clamp(0.5 + Math.abs(cdSlope) + (vUp ? 0.1 : 0), 0, 1), why: `price at the high of the last ${w.length} bars while cumulative delta fell ${(cdSlope * 100).toFixed(0)}% of volume${vUp ? ' on rising volume' : ''} — selling into strength` });
+    if (pxDn && cdSlope > 0.08) out.push({ i: n - 1, t: bars[n - 1].t, mins: bars[n - 1].mins, px: bars[n - 1].c, name: 'Accumulation (bullish delta divergence)', bias: 1, strength: Q.clamp(0.5 + cdSlope + (vUp ? 0.1 : 0), 0, 1), why: `price at the low of the last ${w.length} bars while cumulative delta rose +${(cdSlope * 100).toFixed(0)}% of volume — buying into weakness` });
+  }
+  return out;
+};
+/* regime statistics */
+Q.varianceRatio = (r, k = 6) => { if (r.length < k * 10) return null; const v1 = Q.variance(r); const agg = []; for (let i = k; i <= r.length; i++) { let s = 0; for (let j = i - k; j < i; j++) s += r[j]; agg.push(s); } return Q.variance(agg) / (k * v1); };
+Q.efficiencyRatio = c => { if (c.length < 3) return null; let path = 0; for (let i = 1; i < c.length; i++) path += Math.abs(c[i] - c[i - 1]); return path ? Math.abs(c[c.length - 1] - c[0]) / path : 0; };
+Q.gridSuitability = ({ terrain, gex, spyGex, hmmHigh, vr, er, rvol, withdraw, ivRv }) => {
+  let s = 50; const why = []; const a = (d, t) => { s += d; why.push([d, t]); };
+  if (terrain === 'PINNED') a(12, 'ticker gamma PINNED (dealers dampen moves)'); else if (terrain === 'AMPLIFIED') a(-12, 'ticker gamma AMPLIFIED (dealers chase moves)');
+  if (gex != null) a(Q.clamp(gex * 20, -10, 10), `GEX ${gex.toFixed(2)}`);
+  if (spyGex != null) a(spyGex > 0 ? 5 : -5, `market (SPY) gamma ${spyGex > 0 ? 'positive' : 'negative'}`);
+  if (vr != null) a(vr < 0.9 ? 12 : vr > 1.15 ? -15 : 0, `variance ratio ${vr.toFixed(2)} (${vr < 0.9 ? 'mean-reverting' : vr > 1.15 ? 'trending' : 'random-walk'})`);
+  if (er != null) a(er > 0.5 ? -12 : er < 0.25 ? 6 : 0, `intraday efficiency ${er.toFixed(2)} (${er > 0.5 ? 'trend day' : er < 0.25 ? 'rotational day' : 'mixed'})`);
+  if (hmmHigh != null) a(hmmHigh > 0.7 ? -10 : 0, `HMM high-vol probability ${(hmmHigh * 100).toFixed(0)}%`);
+  if (rvol != null) a(rvol > 2.5 ? -10 : rvol < 0.6 ? -5 : 3, `RVOL ${rvol.toFixed(2)}× (${rvol > 2.5 ? 'news/event volume' : rvol < 0.6 ? 'too quiet — few fills' : 'normal'})`);
+  if (withdraw != null && withdraw < -0.3) a(-8, `liquidity withdrawing (${(withdraw * 100).toFixed(0)}% depth)`);
+  if (ivRv != null) a(ivRv > 1.2 ? 4 : ivRv < 0.8 ? -6 : 0, `implied/realised vol ${ivRv.toFixed(2)} (${ivRv > 1.2 ? 'options expect more than is happening — calm tape' : ivRv < 0.8 ? 'realised exceeds implied — unstable' : 'balanced'})`);
+  return { score: Math.round(Q.clamp(s, 0, 100)), why, label: s >= 65 ? 'GRID-FRIENDLY' : s >= 45 ? 'NEUTRAL' : 'HOSTILE (trend / vol risk)' };
+};
+/* path-based probabilities for a grid (from Monte-Carlo paths) */
+Q.gridProbabilities = (sim, { S0, upper, lower, firstBid, firstAsk, targetPct, steps }) => {
+  const { paths, nPaths } = sim, st = sim.steps, k = Math.min(steps, st); let top = 0, bot = 0, inside = 0, rt = 0, up = 0;
+  for (let p = 0; p < nPaths; p++) { let hiT = false, loT = false, bidHit = false, done = false; for (let s = 0; s < k; s++) { const x = paths[p * st + s] * (S0 / sim.S0);
+      if (x >= upper) hiT = true; if (x <= lower) loT = true;
+      if (!bidHit && x <= firstBid) bidHit = true; else if (bidHit && !done && x >= firstBid * (1 + targetPct / 100)) done = true;
+      if (!done && x >= firstAsk && !bidHit) { /* ask first */ } }
+    const end = paths[p * st + k - 1] * (S0 / sim.S0); if (hiT) top++; if (loT) bot++; if (!hiT && !loT) inside++; if (done) rt++; if (end > S0) up++; }
+  return { pTop: top / nPaths, pBottom: bot / nPaths, pInside: inside / nPaths, pRoundTrip: rt / nPaths, pUpAtEnd: up / nPaths, n: nPaths, steps: k };
+};
+
 root.MMCore = Q;
 if (typeof module !== 'undefined') module.exports = Q;
 })(typeof window !== 'undefined' ? window : globalThis);
@@ -1009,7 +1071,7 @@ async function fetchChainAV(sym) {
 async function refreshOptions(force = false) {
   if (!OPTCFG.key) { const fc = typeof chainFromFeed === 'function' ? chainFromFeed() : [];
     if (fc.length) { S.opt = { ...S.opt, status: 'live', currency: 'USD', chain: fc, summaryT: Date.parse(S.feed.at), src: 'engine feed — ' + (S.feed.source || 'Nasdaq option book'), note: Q.usSession() !== 'RTH' ? 'US options market closed: quotes are from the last session.' : 'Nasdaq chain ≈15 min delayed (same source as your QuantSignal dashboard).' }; computeOptionsIntel(); return; }
-    S.opt = { ...S.opt, status: 'not connected', chain: [], note: 'Waiting for the engine feed (Nasdaq option chain). Optional: a MarketData.app token or Alpha Vantage premium key in the Options Flow tab for real-time chains.' }; return; }
+    S.opt = { ...S.opt, status: 'not connected', chain: [], note: S.feed && !S.feed.error ? `The engine's last option chain for ${S.sym} was empty (source: ${S.feed.source || '—'}, ${ago(Date.parse(S.feed.at))}). It refreshes every engine cycle (Cboe full chain). Optional: a MarketData.app token or Alpha Vantage premium key below for real-time chains.` : 'Waiting for the engine feed (option chain). Optional: a MarketData.app token or Alpha Vantage premium key below for real-time chains.' }; return; }
   if (!force && S.opt.summaryT && Date.now() - S.opt.summaryT < OPTCFG.refresh * 1000) return;
   try {
     S.opt.status = 'loading'; const res = OPTCFG.provider === 'md' ? await fetchChainMD(S.sym) : await fetchChainAV(S.sym);
@@ -1029,7 +1091,7 @@ async function refreshOptions(force = false) {
 /* ---------- order-flow engine ---------- */
 const OF = {
   cvd: 0, walls: new Map(), wallEvents: [], depthHist: [], markQ: [], markouts: [], icLog: store.get('icLog_of', []), lastMid: null,
-  reset() { this.cvd = 0; this.walls = new Map(); this.wallEvents = []; this.depthHist = []; this.markQ = []; this.markouts = []; this.icLog = []; }
+  reset() { this.bars1 = []; this.cvd = 0; this.walls = new Map(); this.wallEvents = []; this.depthHist = []; this.markQ = []; this.markouts = []; this.icLog = []; }
 };
 function mid() { return S.mkt.bid && S.mkt.ask ? (S.mkt.bid + S.mkt.ask) / 2 : S.mkt.last; }
 function onBook(bids, asks, t, rest = false) {
@@ -1041,6 +1103,7 @@ function onTrade(px, sz, side, t) {
   const prev = S.mkt.last ?? px; S.mkt.last = px; S.mkt.tTrade = Date.now();
   S.trades.push({ px, sz, side, t }); const cut = Date.now() - 15 * 6e4; while (S.trades.length && S.trades[0].t < cut) S.trades.shift();
   OF.cvd += side * sz;
+  { const m = Math.floor(Date.now() / 6e4) * 6e4; const B = OF.bars1 || (OF.bars1 = []); let b = B[B.length - 1]; if (!b || b.t !== m) { b = { t: m, o: px, h: px, l: px, c: px, v: 0, sig: 0 }; B.push(b); if (B.length > 300) B.shift(); } b.h = Math.max(b.h, px); b.l = Math.min(b.l, px); b.c = px; b.v += sz; b.sig += side * sz; }
   // wall execution accounting
   const w = OF.walls.get(px); if (w) w.traded += sz;
   // adverse-selection markout queue: an aggressive sell would have filled OUR bid at px
@@ -1701,6 +1764,8 @@ function liveDecision() {
   c(B, pulled('ask') >= 4, `${pulled('ask')} large offers pulled in 2 min`);
   c(B, g30 != null && gNow != null && gNow > g30 + 0.1, `GEX rising ${g30?.toFixed(2)} → ${gNow?.toFixed(2)}`);
   c(B, f?.gai?.down?.verdict === 'TRAP', 'GAI down-side verdict TRAP');
+  const PT = patternsNow(); for (const e of PT.recent) { if (e.bias < 0 && e.strength >= 0.45) T.push(`pattern: ${e.name} (${e.tf})`); if (e.bias > 0 && e.strength >= 0.45) B.push(`pattern: ${e.name} (${e.tf})`); }
+  const GS = regimeNow();
   // START GRID checklist
   const fresh = f && Date.now() - Date.parse(f.at) < 12 * 6e4; const rth = Q.usSession() === 'RTH';
   const hz = typeof planHorizon === 'function' ? planHorizon() : null;
@@ -1712,6 +1777,7 @@ function liveDecision() {
     ['RVOL not extreme (< 3×)', !(fl.rvol5 >= 3), `RVOL ${fl.rvol5 ?? '—'}×`],
     ['Live order flow not strongly against', !(of && of.score * (dir || 1) < -40), `score ${of ? of.score.toFixed(0) : '—'}`],
     ['Price inside predicted range', !hz || (px > hz.lo && px < hz.hi), hz ? `${hz.lo.toFixed(2)} – ${hz.hi.toFixed(2)} (${hz.label})` : '—'],
+    ['Regime suits a grid (score ≥ 45)', GS.score >= 45, `${GS.score}/100 ${GS.label}`],
     ['Spread normal (< 5 bp)', S.mkt.bid ? (S.mkt.ask - S.mkt.bid) / px * 1e4 < 5 : false, S.mkt.bid ? ((S.mkt.ask - S.mkt.bid) / px * 1e4).toFixed(2) + ' bp' : '—']];
   const allOk = chk.every(x => x[1]);
   let verdict, cls, action;
@@ -1727,8 +1793,8 @@ function R_live() {
     <span class="mu">Live order flow (Hyperliquid book & trades) every 5 s · options, GEX, RVOL, tape from the engine every ~2 min (Cboe/Nasdaq/Yahoo — same sources as your dashboard) · ${f ? 'engine ' + ago(Date.parse(f.at)) : 'engine feed not loaded'}</span></div>`;
   const strip = (S.board.rows || []).filter(r => ['SPY', 'QQQ', 'IWM'].includes(r.symbol)).map(r => `<div class="kpi"><span>${r.symbol} · GEX ${r.gex ? sgn(r.gex.norm, 2) : '—'}</span><b>${fmt(r.spot, 2)} <span class="${(r.flow?.last / r.flow?.open - 1) >= 0 ? 'up' : 'dn'}" style="font-size:12px">${r.flow?.open ? sgn((r.flow.last / r.flow.open - 1) * 100, 2) + '%' : ''}</span></b><span>tape ${r.flow?.sigRatio != null ? pct(r.flow.sigRatio, 0) : '—'} · RVOL ${r.flow?.rvol5 ?? '—'}×</span></div>`).join('');
   const dec = !D ? '<div class="note">waiting for live price…</div>' : `<div class="rec ${D.cls === 'dn' ? 'no' : ''}" style="${D.cls === 'up' ? 'border-color:#1a5c3e;background:#06150e' : ''}"><div class="big ${D.cls}">${D.verdict}</div><div class="ac" style="margin-top:4px"><b>What to do:</b> ${esc(D.action)}</div>
-     <div class="cols" style="margin-top:6px"><div><h4>Top / distribution evidence (${D.top.length}/10 — 3 = TOP FORMED)</h4><ul class="ev">${D.top.map(x => `<li class="dn">${esc(x)}</li>`).join('') || '<li class="mu">none</li>'}</ul></div>
-     <div><h4>Bottom / accumulation evidence (${D.bottom.length}/10)</h4><ul class="ev">${D.bottom.map(x => `<li class="up">${esc(x)}</li>`).join('') || '<li class="mu">none</li>'}</ul></div>
+     <div class="cols" style="margin-top:6px"><div><h4>Top / distribution evidence (${D.top.length} — 3 = TOP FORMED)</h4><ul class="ev">${D.top.map(x => `<li class="dn">${esc(x)}</li>`).join('') || '<li class="mu">none</li>'}</ul></div>
+     <div><h4>Bottom / accumulation evidence (${D.bottom.length})</h4><ul class="ev">${D.bottom.map(x => `<li class="up">${esc(x)}</li>`).join('') || '<li class="mu">none</li>'}</ul></div>
      <div><h4>Start-grid checklist</h4><ul class="ev">${D.chk.map(x => `<li class="${x[1] ? 'up' : 'dn'}">${x[1] ? '✓' : '✗'} ${esc(x[0])} <span class="mu">— ${esc(x[2])}</span></li>`).join('')}</ul></div></div>
      <div class="row" style="margin-top:6px"><button class="pri" onclick="openPlanFor('${S.sym}')">Open AI Grid Plan ▸</button><button onclick="ACTIVE='mon';renderActive()">Grid Monitor ▸</button></div></div>`;
   const ofp = of ? `<div class="kpis">${kpi('Order-flow score', `<span class="${of.score >= 0 ? 'up' : 'dn'}">${fmt(of.score, 0)}</span>`)}${kpi('Aggressive buy / sell 1m', `${fmt(of.buy1, 2)} / ${fmt(of.sell1, 2)}`)}${kpi('5-min aggressor flow', pct(of.flow5, 0))}${kpi('CVD (session)', fmt(of.cvd, 2))}${kpi('Book imbalance top-20', pct(of.i20, 0))}${kpi('Depth ±0.5% vs avg', pct(of.withdraw, 0))}${kpi('Trade velocity', fmt(of.velocity, 1) + '/s')}${kpi('Adverse selection', of.advSel != null ? fmt(of.advSel, 2) + 'bp' : 'warming up')}</div>
@@ -1749,9 +1815,55 @@ function R_live() {
     .map(({ r }) => { const F2 = r.flow; const gates = [F2.rvol5 >= 2, F2.z5 >= 2, F2.stack >= 1.5]; const side = F2.sigRatio > 0.05 ? 'BUY' : F2.sigRatio < -0.05 ? 'SELL' : '—';
       return `<tr${r.symbol === S.sym ? ' class="hl"' : ''}><td>${(S.universe || []).some(u => u.name === r.symbol) ? `<button onclick="switchSym('${r.symbol}')">${r.symbol}</button>` : r.symbol}</td><td>${fmt(F2.last, 2)}</td><td class="${F2.last >= F2.open ? 'up' : 'dn'}">${F2.open ? sgn((F2.last / F2.open - 1) * 100, 2) + '%' : '—'}</td><td>${F2.rvol5 ?? '—'}×</td><td>${F2.z5 ?? '—'}</td><td>${gates.map(x => x ? '✓' : '·').join(' ')}</td><td>${F2.stack ?? '—'}×</td><td>${F2.last > F2.pdh ? '<span class="up">> PDH</span>' : F2.last < F2.pdl ? '<span class="dn">< PDL</span>' : 'inside'}</td><td class="${side === 'BUY' ? 'up' : side === 'SELL' ? 'dn' : ''}">${side}</td><td class="${F2.sigRatio >= 0 ? 'up' : 'dn'}">${pct(F2.sigRatio, 0)}</td><td>${r.gex ? sgn(r.gex.norm, 2) : '—'}</td></tr>`; });
   return panel(`Live ticker — ${S.sym} · ${fp(mid())}`, pick + (strip ? `<div class="kpis" style="margin-top:6px">${strip}</div>` : '') + '<div style="margin-top:8px"></div>' + dec)
-    + `<div class="cols">${panel('Order flow — live every 5 s (Hyperliquid)', ofp)}${panel('Options flow & gamma (engine)', opp)}</div>`
+    + R_extra() + `<div class="cols">${panel('Order flow — live every 5 s (Hyperliquid)', ofp)}${panel('Options flow & gamma (engine)', opp)}</div>`
     + panel(`${S.sym} — by 5-minute interval${fl ? ` · VWAP ${fmt(fl.vwap, 2)} · HOD ${fmt(fl.hod, 2)} / LOD ${fmt(fl.lod, 2)} · PDH ${fmt(fl.pdh, 2)} · PDL ${fmt(fl.pdl, 2)} · RVOL base ${fl.sessions} sessions` : ''}`, rows.length ? tbl(['Interval', 'Price', 'Walls (call / put)', 'Vol', 'RVOL', 'Signed vol', 'Running', 'Read', '$Γ at spot', 'Δ$Γ'], rows) : '<div class="note">No intraday rows yet (fills in during the US session).</div>')
     + `<div class="cols">${panel('Gamma by session — last 20 (stored by the engine)', sess || '<div class="note">Builds up one session per day from now.</div>')}${panel('Candidate scan — RVOL ≥ 2× · z ≥ 2 · day stack ≥ 1.5×', tbl(['Sym', 'Last', 'Day', 'RVOL 5m', 'z', 'Gates', 'Stack', 'PDH/PDL', 'Side', 'Tape', 'GEX'], scan))}</div>`;
+}
+
+/* ===== patterns, regime and probabilities for the Live Ticker ===== */
+function engineBars() { const f = S.feed && !S.feed.error ? S.feed : null; const R = f?.flow?.rows || [];
+  return R.map((r, i) => ({ mins: r[0], c: r[1], v: r[2], rvol: r[3], sig: r[4], h: r[6] ?? r[1], l: r[7] ?? r[1], o: r[8] ?? (R[i - 1] ? R[i - 1][1] : r[1]) })); }
+function patternsNow() {
+  const f = S.feed && !S.feed.error ? S.feed : null, fl = f?.flow || {};
+  const p5 = Q.detectPatterns(engineBars(), { pdh: fl.pdh, pdl: fl.pdl, vwap: fl.vwap }).map(e => ({ ...e, tf: '5-min stock (engine)' }));
+  const b1 = (OF.bars1 || []).slice(0, -1); const p1 = Q.detectPatterns(b1, { lookback: 15 }).map(e => ({ ...e, tf: '1-min perp (live)' }));
+  const hm = m => `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
+  const all = [...p1.map(e => ({ ...e, when: ts(e.t), age: (Date.now() - e.t) / 6e4 })), ...p5.map(e => ({ ...e, when: hm(e.mins) + ' ET', age: (() => { const n = Q.usSession() === 'RTH' ? (new Date().getUTCHours() * 60 + new Date().getUTCMinutes()) : null; return null; })() }))];
+  const recent = [...p1.filter(e => (Date.now() - e.t) < 30 * 6e4), ...p5.slice(-4)]; // live events < 30 min, last few engine events
+  const score = Q.sum(recent.map(e => e.bias * e.strength));
+  return { all: all.sort((a, b) => (b.t || 0) - (a.t || 0)), recent, score, p1, p5 };
+}
+function regimeNow() {
+  const f = S.feed && !S.feed.error ? S.feed : null; const fb = S.feedBars?.sym === S.sym ? S.feedBars.bars : null;
+  const r5 = fb ? Q.logReturns(fb.slice(-78 * 10).map(b => b.c)) : (S.candles1m.length > 300 ? Q.logReturns(S.candles1m.filter((b, i) => i % 5 === 0).slice(-780).map(b => b.c)) : []);
+  const vr = Q.varianceRatio(r5, 6); const todays = engineBars().map(b => b.c); const er = todays.length >= 6 ? Q.efficiencyRatio(todays) : (OF.bars1?.length > 30 ? Q.efficiencyRatio(OF.bars1.slice(-60).map(b => b.c)) : null);
+  const rtoday = Q.logReturns(todays); const rv = rtoday.length > 5 ? Q.std(rtoday) * Math.sqrt(78 * 252) : null; const iv = f?.iv?.front ?? f?.iv?.mid; const ivRv = iv && rv ? (iv / 100) / rv : null;
+  const spyG = (S.board.rows || []).find(r => r.symbol === 'SPY')?.gex?.norm ?? null; const R = marketRegime();
+  const g = Q.gridSuitability({ terrain: f?.map?.terrain, gex: f?.gex?.norm ?? null, spyGex: spyG, hmmHigh: S.hmm?.pHigh, vr, er, rvol: f?.flow?.rvol5 ?? null, withdraw: S.of?.withdraw, ivRv });
+  return { ...g, vr, er, ivRv, rv, iv, market: R, terrain: f?.map?.terrain, hmm: S.hmm };
+}
+function probsNow() {
+  if (!S.sim || !mid()) return null; const px = mid(); const p = S.plan && !S.plan.error ? S.plan : null; const hz = planHorizon();
+  const upper = p?.upper ?? hz?.hi, lower = p?.lower ?? hz?.lo; if (!upper || !lower) return null;
+  const step = p?.step ?? S.cfg.step, target = p?.target ?? S.cfg.target;
+  const P2 = Q.gridProbabilities(S.sim, { S0: px, upper, lower, firstBid: px * (1 - step / 100), firstAsk: px * (1 + step / 100), targetPct: target, steps: 120 });
+  const P4 = Q.gridProbabilities(S.sim, { S0: px, upper, lower, firstBid: px * (1 - step / 100), firstAsk: px * (1 + step / 100), targetPct: target, steps: 240 });
+  const dir = Object.fromEntries(Object.entries(S.ml?.models || {}).filter(([, m]) => !m.error && m.live).map(([H, m]) => [ML_H[H], { pUp: m.live.pUp, auc: m.dir.auc, valid: m.dir.valid, b80: m.live.b80 }]));
+  return { P2, P4, upper, lower, step, target, dir, fromPlan: !!p };
+}
+function R_extra() {
+  const P = patternsNow(), G = regimeNow(), PR = probsNow(); const col = x => x > 0 ? 'up' : x < 0 ? 'dn' : 'mu';
+  const reg = `<div class="row" style="align-items:flex-end"><div class="big ${G.score >= 65 ? 'up' : G.score >= 45 ? 'wa' : 'dn'}">${G.score}/100</div><div><b class="${G.score >= 65 ? 'up' : G.score >= 45 ? 'wa' : 'dn'}">${G.label}</b><div class="mu">grid-suitability score</div></div></div>
+    <div class="bar" style="margin:6px 0"><i style="width:${G.score}%;background:${G.score >= 65 ? 'var(--up)' : G.score >= 45 ? 'var(--wa)' : 'var(--dn)'}"></i></div>
+    <div class="kpis">${kpi('Ticker gamma (MAP)', G.terrain || '—')}${kpi('Market gamma', `<span class="${G.market.cls}">${G.market.label.split(' —')[0]}</span>`)}${kpi('Volatility regime (HMM)', G.hmm ? `${G.hmm.regime} ${pct(G.hmm.pHigh, 0)}` : '—')}${kpi('Trend vs mean-revert (VR)', G.vr != null ? `${G.vr.toFixed(2)} ${G.vr < 0.9 ? '· mean-reverting' : G.vr > 1.15 ? '· trending' : '· random walk'}` : '—')}${kpi('Day type (efficiency)', G.er != null ? `${G.er.toFixed(2)} ${G.er > 0.5 ? '· trend day' : G.er < 0.25 ? '· rotational' : '· mixed'}` : '—')}${kpi('Implied / realised vol', G.ivRv != null ? G.ivRv.toFixed(2) : '—')}</div>
+    <ul class="ev">${G.why.map(([d, t]) => `<li class="${d > 0 ? 'up' : d < 0 ? 'dn' : 'mu'}">${d > 0 ? '+' : ''}${d.toFixed(0)} · ${esc(t)}</li>`).join('')}</ul>`;
+  const pat = `<div class="kpis">${kpi('Net pattern pressure', `<span class="${col(P.score)}">${P.score >= 0 ? '+' : ''}${P.score.toFixed(2)}</span> ${P.score > 0.5 ? '· accumulation / absorption of selling' : P.score < -0.5 ? '· distribution / absorption of buying' : '· balanced'}`)}${kpi('Live 1-min events (30 min)', P.p1.filter(e => (Date.now() - e.t) < 30 * 6e4).length)}${kpi('Engine 5-min events today', P.p5.length)}</div>
+    ${tbl(['When', 'Timeframe', 'Pattern', 'Bias', 'Strength', 'Evidence'], P.all.slice(0, 14).map(e => `<tr><td>${e.when}</td><td>${e.tf}</td><td><b>${esc(e.name)}</b></td><td class="${col(e.bias)}">${e.bias > 0 ? 'BULLISH' : e.bias < 0 ? 'BEARISH' : 'NEUTRAL'}</td><td>${pct(e.strength, 0)}</td><td style="text-align:left;white-space:normal">${esc(e.why)}</td></tr>`))}
+    <div class="note">Absorption = heavy one-sided aggression that price doesn't follow (the passive side is absorbing). Distribution / accumulation = price at highs / lows while cumulative delta diverges. Upthrust / spring = failed breakout / breakdown on volume. Live events use 1-min bars built from the Hyperliquid tape; engine events use the stock's 5-min bars with same-slot RVOL.</div>`;
+  const pr = !PR ? '<div class="note">waiting for forecast paths…</div>' : `<div class="kpis">${kpi('P(touch grid top) 2h / 4h', `${pct(PR.P2.pTop, 0)} / ${pct(PR.P4.pTop, 0)}`)}${kpi('P(touch grid bottom) 2h / 4h', `${pct(PR.P2.pBottom, 0)} / ${pct(PR.P4.pBottom, 0)}`)}${kpi('P(stays inside range) 2h / 4h', `${pct(PR.P2.pInside, 0)} / ${pct(PR.P4.pInside, 0)}`)}${kpi('P(≥1 round trip) 2h / 4h', `${pct(PR.P2.pRoundTrip, 0)} / ${pct(PR.P4.pRoundTrip, 0)}`)}${kpi('P(above now at 4h)', pct(PR.P4.pUpAtEnd, 0))}</div>
+    ${tbl(['ML horizon', 'P(up)', 'Reliability (test AUC)', 'Used?', '80% range'], Object.entries(PR.dir).map(([h, d]) => `<tr><td>${h}</td><td>${pct(d.pUp, 0)}</td><td>${d.auc.toFixed(3)} ${d.auc > 0.55 ? '<span class="up">good</span>' : d.auc > 0.52 ? '<span class="wa">weak</span>' : '<span class="dn">coin-flip</span>'}</td><td>${d.valid ? '<span class="up">yes</span>' : '<span class="mu">no — below bar</span>'}</td><td>${fp(mid() * Math.exp(d.b80[0]))} – ${fp(mid() * Math.exp(d.b80[1]))}</td></tr>`))}
+    <div class="note">Range ${fp(PR.lower)} – ${fp(PR.upper)} ${PR.fromPlan ? '(your AI plan)' : '(forecast 90% band)'}, step ${PR.step.toFixed(3)}%, target ${PR.target.toFixed(3)}%. Path probabilities come from 400 calibrated GARCH-FHS simulations; P(up) from the gradient-boosted classifier, shown with its out-of-sample AUC (0.5 = coin flip).</div>`;
+  return `<div class="cols">${panel('Regime & grid suitability', reg)}${panel('Probabilities (ML + simulation)', pr)}</div>${panel('Absorption / distribution patterns', pat)}`;
 }
 
 /* ===== APP PART 4: rendering, charts, init ===== */

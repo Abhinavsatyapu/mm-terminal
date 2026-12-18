@@ -779,6 +779,68 @@ Q.planScenarios = (plan, { costs, legs = [], pricer = Q.defaultPricer, now = Dat
   });
 };
 
+
+/* =================== ORDER-FLOW PATTERNS (absorption / distribution / Wyckoff events) =================== */
+/* bars: [{t|mins, o,h,l,c, v, sig, rvol?}] oldest→newest. Returns detected events with bias (+1 bullish / −1 bearish). */
+Q.detectPatterns = (bars, { pdh = null, pdl = null, vwap = null, lookback = 12 } = {}) => {
+  const out = []; if (!bars || bars.length < 6) return out;
+  const rng = b => Math.max(1e-9, (b.h ?? b.c) - (b.l ?? b.c));
+  for (let i = 5; i < bars.length; i++) {
+    const b = bars[i], win = bars.slice(Math.max(0, i - lookback), i); const atr = Q.mean(win.map(rng)) || rng(b), vAvg = Q.mean(win.map(x => x.v)) || b.v;
+    const rv = b.rvol ?? (vAvg ? b.v / vAvg : 1), flow = b.v ? b.sig / b.v : 0, dC = b.c - bars[i - 1].c, pos = (b.c - (b.l ?? b.c)) / rng(b);
+    const hiN = Math.max(...win.map(x => x.h ?? x.c)), loN = Math.min(...win.map(x => x.l ?? x.c)); const ev = (name, bias, strength, why) => out.push({ i, t: b.t, mins: b.mins, px: b.c, name, bias, strength: Q.clamp(strength, 0, 1), why });
+    // 1. absorption: heavy one-sided aggression, price does not follow
+    if (rv >= 1.5 && flow <= -0.25 && dC >= -0.25 * atr && pos >= 0.45) ev('Selling absorbed', 1, 0.4 + 0.15 * (rv - 1.5) + Math.abs(flow) * 0.5, `RVOL ${rv.toFixed(1)}× with ${(flow * 100).toFixed(0)}% net selling, but price held (${dC >= 0 ? '+' : ''}${dC.toFixed(2)}) and closed in the upper half — passive buyers absorbing`);
+    if (rv >= 1.5 && flow >= 0.25 && dC <= 0.25 * atr && pos <= 0.55) ev('Buying absorbed', -1, 0.4 + 0.15 * (rv - 1.5) + flow * 0.5, `RVOL ${rv.toFixed(1)}× with +${(flow * 100).toFixed(0)}% net buying, but price stalled and closed in the lower half — passive sellers absorbing`);
+    // 2. upthrust / spring (failed breakout through the recent range or prior-day level)
+    const upLvl = pdh && (b.h ?? b.c) > pdh && hiN < pdh * 1.002 ? pdh : hiN, dnLvl = pdl && (b.l ?? b.c) < pdl && loN > pdl * 0.998 ? pdl : loN;
+    if ((b.h ?? b.c) > upLvl && b.c < upLvl && rv >= 1.2 && pos <= 0.45) ev('Upthrust (failed breakout)', -1, 0.5 + 0.1 * rv, `poked above ${upLvl.toFixed(2)} to ${(b.h ?? b.c).toFixed(2)} on ${rv.toFixed(1)}× volume, closed back below — trapped buyers`);
+    if ((b.l ?? b.c) < dnLvl && b.c > dnLvl && rv >= 1.2 && pos >= 0.55) ev('Spring (failed breakdown)', 1, 0.5 + 0.1 * rv, `dipped below ${dnLvl.toFixed(2)} to ${(b.l ?? b.c).toFixed(2)} on ${rv.toFixed(1)}× volume, closed back above — trapped sellers`);
+    // 3. climax: extreme volume + wide range at an extreme
+    if (rv >= 2.5 && rng(b) >= 1.8 * atr && b.c >= hiN * 0.998 && pos <= 0.6) ev('Buying climax', -1, 0.6, `RVOL ${rv.toFixed(1)}×, range ${(rng(b) / atr).toFixed(1)}× ATR at the highs, close off the top — exhaustion`);
+    if (rv >= 2.5 && rng(b) >= 1.8 * atr && b.c <= loN * 1.002 && pos >= 0.4) ev('Selling climax', 1, 0.6, `RVOL ${rv.toFixed(1)}×, range ${(rng(b) / atr).toFixed(1)}× ATR at the lows, close off the bottom — capitulation`);
+    // 4. effort vs result: big volume, tiny range (churn) at an extreme
+    if (rv >= 2 && rng(b) <= 0.6 * atr) ev(b.c >= hiN * 0.997 ? 'Churn at highs (effort, no result)' : b.c <= loN * 1.003 ? 'Churn at lows (effort, no result)' : 'Churn (effort, no result)', b.c >= hiN * 0.997 ? -1 : b.c <= loN * 1.003 ? 1 : 0, 0.35, `${rv.toFixed(1)}× volume on a ${(rng(b) / atr).toFixed(1)}× ATR range bar`);
+    // 5. initiative: breakout with volume and tape in the same direction
+    if (b.c > hiN && rv >= 1.5 && flow >= 0.15 && pos >= 0.6) ev('Initiative buying (breakout)', 1, 0.4 + flow, `closed above ${hiN.toFixed(2)} on ${rv.toFixed(1)}× volume, tape +${(flow * 100).toFixed(0)}%`);
+    if (b.c < loN && rv >= 1.5 && flow <= -0.15 && pos <= 0.4) ev('Initiative selling (breakdown)', -1, 0.4 - flow, `closed below ${loN.toFixed(2)} on ${rv.toFixed(1)}× volume, tape ${(flow * 100).toFixed(0)}%`);
+  }
+  // 6. distribution / accumulation: price at highs (lows) while cumulative delta diverges over the last ~6 bars
+  const n = bars.length, w = bars.slice(-8); if (w.length >= 6) {
+    let cum = 0; const cd = w.map(x => (cum += x.sig)); const pxUp = w[w.length - 1].c >= Math.max(...w.slice(0, -1).map(x => x.c)) * 0.998, pxDn = w[w.length - 1].c <= Math.min(...w.slice(0, -1).map(x => x.c)) * 1.002;
+    const cdSlope = (cd[cd.length - 1] - cd[0]) / (Q.sum(w.map(x => x.v)) || 1), vUp = Q.mean(w.slice(-3).map(x => x.v)) >= Q.mean(w.slice(0, 3).map(x => x.v));
+    if (pxUp && cdSlope < -0.08) out.push({ i: n - 1, t: bars[n - 1].t, mins: bars[n - 1].mins, px: bars[n - 1].c, name: 'Distribution (bearish delta divergence)', bias: -1, strength: Q.clamp(0.5 + Math.abs(cdSlope) + (vUp ? 0.1 : 0), 0, 1), why: `price at the high of the last ${w.length} bars while cumulative delta fell ${(cdSlope * 100).toFixed(0)}% of volume${vUp ? ' on rising volume' : ''} — selling into strength` });
+    if (pxDn && cdSlope > 0.08) out.push({ i: n - 1, t: bars[n - 1].t, mins: bars[n - 1].mins, px: bars[n - 1].c, name: 'Accumulation (bullish delta divergence)', bias: 1, strength: Q.clamp(0.5 + cdSlope + (vUp ? 0.1 : 0), 0, 1), why: `price at the low of the last ${w.length} bars while cumulative delta rose +${(cdSlope * 100).toFixed(0)}% of volume — buying into weakness` });
+  }
+  return out;
+};
+/* regime statistics */
+Q.varianceRatio = (r, k = 6) => { if (r.length < k * 10) return null; const v1 = Q.variance(r); const agg = []; for (let i = k; i <= r.length; i++) { let s = 0; for (let j = i - k; j < i; j++) s += r[j]; agg.push(s); } return Q.variance(agg) / (k * v1); };
+Q.efficiencyRatio = c => { if (c.length < 3) return null; let path = 0; for (let i = 1; i < c.length; i++) path += Math.abs(c[i] - c[i - 1]); return path ? Math.abs(c[c.length - 1] - c[0]) / path : 0; };
+Q.gridSuitability = ({ terrain, gex, spyGex, hmmHigh, vr, er, rvol, withdraw, ivRv }) => {
+  let s = 50; const why = []; const a = (d, t) => { s += d; why.push([d, t]); };
+  if (terrain === 'PINNED') a(12, 'ticker gamma PINNED (dealers dampen moves)'); else if (terrain === 'AMPLIFIED') a(-12, 'ticker gamma AMPLIFIED (dealers chase moves)');
+  if (gex != null) a(Q.clamp(gex * 20, -10, 10), `GEX ${gex.toFixed(2)}`);
+  if (spyGex != null) a(spyGex > 0 ? 5 : -5, `market (SPY) gamma ${spyGex > 0 ? 'positive' : 'negative'}`);
+  if (vr != null) a(vr < 0.9 ? 12 : vr > 1.15 ? -15 : 0, `variance ratio ${vr.toFixed(2)} (${vr < 0.9 ? 'mean-reverting' : vr > 1.15 ? 'trending' : 'random-walk'})`);
+  if (er != null) a(er > 0.5 ? -12 : er < 0.25 ? 6 : 0, `intraday efficiency ${er.toFixed(2)} (${er > 0.5 ? 'trend day' : er < 0.25 ? 'rotational day' : 'mixed'})`);
+  if (hmmHigh != null) a(hmmHigh > 0.7 ? -10 : 0, `HMM high-vol probability ${(hmmHigh * 100).toFixed(0)}%`);
+  if (rvol != null) a(rvol > 2.5 ? -10 : rvol < 0.6 ? -5 : 3, `RVOL ${rvol.toFixed(2)}× (${rvol > 2.5 ? 'news/event volume' : rvol < 0.6 ? 'too quiet — few fills' : 'normal'})`);
+  if (withdraw != null && withdraw < -0.3) a(-8, `liquidity withdrawing (${(withdraw * 100).toFixed(0)}% depth)`);
+  if (ivRv != null) a(ivRv > 1.2 ? 4 : ivRv < 0.8 ? -6 : 0, `implied/realised vol ${ivRv.toFixed(2)} (${ivRv > 1.2 ? 'options expect more than is happening — calm tape' : ivRv < 0.8 ? 'realised exceeds implied — unstable' : 'balanced'})`);
+  return { score: Math.round(Q.clamp(s, 0, 100)), why, label: s >= 65 ? 'GRID-FRIENDLY' : s >= 45 ? 'NEUTRAL' : 'HOSTILE (trend / vol risk)' };
+};
+/* path-based probabilities for a grid (from Monte-Carlo paths) */
+Q.gridProbabilities = (sim, { S0, upper, lower, firstBid, firstAsk, targetPct, steps }) => {
+  const { paths, nPaths } = sim, st = sim.steps, k = Math.min(steps, st); let top = 0, bot = 0, inside = 0, rt = 0, up = 0;
+  for (let p = 0; p < nPaths; p++) { let hiT = false, loT = false, bidHit = false, done = false; for (let s = 0; s < k; s++) { const x = paths[p * st + s] * (S0 / sim.S0);
+      if (x >= upper) hiT = true; if (x <= lower) loT = true;
+      if (!bidHit && x <= firstBid) bidHit = true; else if (bidHit && !done && x >= firstBid * (1 + targetPct / 100)) done = true;
+      if (!done && x >= firstAsk && !bidHit) { /* ask first */ } }
+    const end = paths[p * st + k - 1] * (S0 / sim.S0); if (hiT) top++; if (loT) bot++; if (!hiT && !loT) inside++; if (done) rt++; if (end > S0) up++; }
+  return { pTop: top / nPaths, pBottom: bot / nPaths, pInside: inside / nPaths, pRoundTrip: rt / nPaths, pUpAtEnd: up / nPaths, n: nPaths, steps: k };
+};
+
 root.MMCore = Q;
 if (typeof module !== 'undefined') module.exports = Q;
 })(typeof window !== 'undefined' ? window : globalThis);

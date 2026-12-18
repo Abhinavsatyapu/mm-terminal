@@ -188,6 +188,18 @@ T('plan scenarios: long plan gains on upside, loses on downside; option legs add
   const up = sc.find(x => x.name.startsWith('Upside')), dn = sc.find(x => x.name.startsWith('Downside')), bd = sc.find(x => x.name.startsWith('Breakdown'));
   assert(up.fut > 0 && dn.fut < 0, JSON.stringify([up.fut, dn.fut])); assert(bd.legPnl[0].pnl > 0 && Math.abs(bd.net - bd.fut - bd.opt) < 1e-9);
 });
+console.log('Patterns & regime');
+T('pattern detector: absorption, upthrust, distribution divergence', () => {
+  const base = []; for (let i = 0; i < 12; i++) base.push({ mins: 570 + 5 * i, o: 100, h: 100.3, l: 99.7, c: 100 + (i % 2 ? 0.05 : -0.05), v: 1000, sig: 0 });
+  const abs = Q.detectPatterns([...base, { mins: 630, o: 100, h: 100.3, l: 99.8, c: 100.2, v: 3000, sig: -1500 }]); assert(abs.some(e => e.name === 'Selling absorbed' && e.bias === 1), JSON.stringify(abs));
+  const ut = Q.detectPatterns([...base, { mins: 630, o: 100.1, h: 100.8, l: 99.9, c: 100.0, v: 2500, sig: -500 }]); assert(ut.some(e => e.name.startsWith('Upthrust')), JSON.stringify(ut));
+  const dist = [...base.slice(0, 6), ...[0, 1, 2, 3, 4, 5, 6, 7].map(i => ({ mins: 600 + 5 * i, o: 100 + i * 0.1, h: 100.2 + i * 0.1, l: 99.9 + i * 0.1, c: 100.1 + i * 0.1, v: 1200 + i * 50, sig: -400 }))];
+  assert(Q.detectPatterns(dist).some(e => e.name.startsWith('Distribution')));
+});
+T('regime stats + suitability', () => { const rnd = Q.rng(3); const mr = [], tr = []; let x = 0; for (let i = 0; i < 600; i++) { const e = rnd() - 0.5; mr.push(e - (mr[i - 1] || 0) * 0.5); tr.push(e + (tr[i - 1] || 0) * 0.4); }
+  assert(Q.varianceRatio(mr) < 0.8 && Q.varianceRatio(tr) > 1.3); assert(Q.efficiencyRatio([1, 2, 3, 4]) === 1);
+  const g = Q.gridSuitability({ terrain: 'PINNED', gex: 0.4, spyGex: 0.1, vr: 0.8, er: 0.2, rvol: 1.1, hmmHigh: 0.2 }); assert(g.score >= 75 && g.label === 'GRID-FRIENDLY');
+  assert(Q.gridSuitability({ terrain: 'AMPLIFIED', gex: -0.4, vr: 1.3, er: 0.7, rvol: 3 }).score < 30); });
 console.log('Backtest');
 T('OHLCV backtest runs and reports metrics', () => {
   const r = Q.backtestGrid(h1, { name: 'fixed', mode: 'fixed', capital: 100000, recenterBars: 24, volWin: 48, kVol: 1, makerFee: 0.00015, takerFee: 0.00045,

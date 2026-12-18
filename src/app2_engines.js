@@ -3,7 +3,7 @@
 /* ---------- order-flow engine ---------- */
 const OF = {
   cvd: 0, walls: new Map(), wallEvents: [], depthHist: [], markQ: [], markouts: [], icLog: store.get('icLog_of', []), lastMid: null,
-  reset() { this.cvd = 0; this.walls = new Map(); this.wallEvents = []; this.depthHist = []; this.markQ = []; this.markouts = []; this.icLog = []; }
+  reset() { this.bars1 = []; this.cvd = 0; this.walls = new Map(); this.wallEvents = []; this.depthHist = []; this.markQ = []; this.markouts = []; this.icLog = []; }
 };
 function mid() { return S.mkt.bid && S.mkt.ask ? (S.mkt.bid + S.mkt.ask) / 2 : S.mkt.last; }
 function onBook(bids, asks, t, rest = false) {
@@ -15,6 +15,7 @@ function onTrade(px, sz, side, t) {
   const prev = S.mkt.last ?? px; S.mkt.last = px; S.mkt.tTrade = Date.now();
   S.trades.push({ px, sz, side, t }); const cut = Date.now() - 15 * 6e4; while (S.trades.length && S.trades[0].t < cut) S.trades.shift();
   OF.cvd += side * sz;
+  { const m = Math.floor(Date.now() / 6e4) * 6e4; const B = OF.bars1 || (OF.bars1 = []); let b = B[B.length - 1]; if (!b || b.t !== m) { b = { t: m, o: px, h: px, l: px, c: px, v: 0, sig: 0 }; B.push(b); if (B.length > 300) B.shift(); } b.h = Math.max(b.h, px); b.l = Math.min(b.l, px); b.c = px; b.v += sz; b.sig += side * sz; }
   // wall execution accounting
   const w = OF.walls.get(px); if (w) w.traded += sz;
   // adverse-selection markout queue: an aggressive sell would have filled OUR bid at px
