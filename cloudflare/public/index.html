@@ -776,31 +776,43 @@ Q.gbmFit = (X, y, { loss = 'quantile', alpha = 0.5, nTrees = 80, depth = 3, lr =
 Q.auc = (p, y) => { const pos = [], neg = []; p.forEach((v, i) => (y[i] ? pos : neg).push(v)); if (!pos.length || !neg.length) return 0.5; let s = 0; const ns = [...neg].sort((a, b) => a - b);
   for (const v of pos) { let lo = 0, hi = ns.length; while (lo < hi) { const m = (lo + hi) >> 1; if (ns[m] < v) lo = m + 1; else hi = m; } let eq = lo; while (eq < ns.length && ns[eq] === v) eq++; s += lo + (eq - lo) / 2; } return s / (pos.length * neg.length); };
 
-/* Intraday feature set from regular-session 5-minute bars (causal: every feature uses only bars ≤ t) */
-Q.FEATURES = ['ret_5m', 'ret_15m', 'ret_30m', 'ret_1h', 'ret_day', 'gap', 'rv_1h', 'rv_day', 'rv_ratio', 'pos_in_range', 'vwap_dist', 'rvol_slot', 'tape_30m', 'tod', 'pdh_dist', 'pdl_dist', 'spy_ret_1h'];
-Q.buildIntradayDataset = (bars, { horizons = [6, 12, 24], spy = null } = {}) => {
-  // bars: [{t, day, mins, o,h,l,c,v}] sorted; returns rows with features + forward returns per horizon (same day only)
+/* Intraday feature set (causal: every feature uses only data ≤ t).
+   Price/vol · order flow (tick-signed tape, cumulative delta, absorption, effort-vs-result) · options/gamma (GEX, MAP, flip & wall
+   distances, IV — joined from the engine's 15-min history when available). */
+Q.FEATURES = ['ret_5m', 'ret_15m', 'ret_30m', 'ret_1h', 'ret_day', 'gap', 'rv_1h', 'rv_day', 'rv_ratio', 'pos_in_range', 'vwap_dist', 'rvol_slot', 'tod', 'pdh_dist', 'pdl_dist', 'spy_ret_1h',
+  'tape_30m', 'tape_1h', 'cd_slope_day', 'absorption', 'vol_z', 'range_atr', 'close_pos', 'hod_dist', 'lod_dist',
+  'gex_norm', 'map_score', 'flip_dist', 'callwall_dist', 'putwall_dist', 'iv_front', 'iv_rv', 'gai_up_setup'];
+Q.parseHist = h => { if (!h || !h.rows) return []; const ix = Object.fromEntries(h.cols.map((c, i) => [c, i])); const num = v => v === '' || v == null ? NaN : +v;
+  return h.rows.map(r => ({ t: Date.parse(r[ix.ts]), gex: num(r[ix.gex_norm]), map: num(r[ix.map_score]), flip: num(r[ix.flip]), cw: num(r[ix.call_wall]), pw: num(r[ix.put_wall]), iv: num(r[ix.atm_iv_front]), gaiUp: r[ix.gai_up] })).filter(x => x.t > 0).sort((a, b) => a.t - b.t); };
+Q.buildIntradayDataset = (bars, { horizons = [6, 12, 24], spy = null, hist = null } = {}) => {
   const byDay = new Map(); bars.forEach((b, i) => { (byDay.get(b.day) || byDay.set(b.day, []).get(b.day)).push(i); });
   const days = [...byDay.keys()].sort(); const slotHist = new Map(); const rows = [];
-  const spyByT = spy ? new Map(spy.map(b => [b.t, b.c])) : null;
+  const spyByT = spy ? new Map(spy.map(b => [b.t, b.c])) : null; const H = hist ? Q.parseHist(hist) : []; let hp = 0;
   let prevDay = null;
   for (const day of days) {
-    const ix = byDay.get(day); const open = bars[ix[0]].o; let pv = 0, vv = 0, hi = -Infinity, lo = Infinity, sign = 0, last = prevDay ? prevDay.c : null;
-    const sigs = [];
+    const ix = byDay.get(day); const open = bars[ix[0]].o; let pv = 0, vv = 0, hi = -Infinity, lo = Infinity, sign = 0, last = prevDay ? prevDay.c : null, cumSig = 0;
+    const sigs = [], vols = [], rngs = [];
     ix.forEach((i, k) => {
       const b = bars[i]; pv += (b.h + b.l + b.c) / 3 * b.v; vv += b.v; hi = Math.max(hi, b.h); lo = Math.min(lo, b.l);
-      const s0 = last == null ? 0 : Math.sign(b.c - last); if (s0) sign = s0; last = b.c; sigs.push(sign * b.v);
+      const s0 = last == null ? 0 : Math.sign(b.c - last); if (s0) sign = s0; last = b.c; const sg = sign * b.v; sigs.push(sg); vols.push(b.v); rngs.push(b.h - b.l); cumSig += sg;
       const c = j => bars[ix[Math.max(0, k - j)]].c; const lr = j => Math.log(b.c / c(j));
       const rets = []; for (let q = Math.max(1, k - 11); q <= k; q++) rets.push(Math.log(bars[ix[q]].c / bars[ix[q - 1]].c));
       const retsD = []; for (let q = 1; q <= k; q++) retsD.push(Math.log(bars[ix[q]].c / bars[ix[q - 1]].c));
-      const rv1 = rets.length > 2 ? Q.std(rets) : null, rvd = retsD.length > 5 ? Q.std(retsD) : rv1;
-      const sh = slotHist.get(b.mins) || []; const slotMean = sh.length >= 5 ? Q.mean(sh.slice(-20)) : null;
-      const s30 = sigs.slice(-6), v30 = ix.slice(Math.max(0, k - 5), k + 1).reduce((a, q) => a + bars[q].v, 0);
+      const rv1 = rets.length > 2 ? Q.std(rets) : null, rvd = retsD.length > 5 ? Q.std(retsD) : rv1, rvs = rv1 || 1e-3;
+      const sh = slotHist.get(b.mins) || []; const slotMean = sh.length >= 5 ? Q.mean(sh.slice(-20)) : null; const rvol = slotMean ? b.v / slotMean : null;
+      const sumWin = (arr, n) => Q.sum(arr.slice(-n)); const v6 = sumWin(vols, 6), v12 = sumWin(vols, 12);
+      const vw = vols.slice(-20), vz = vw.length > 5 ? (b.v - Q.mean(vw)) / (Q.std(vw) || 1) : 0; const atr = Q.mean(rngs.slice(-12)) || (b.h - b.l) || 1e-9;
+      const flow5 = b.v ? sg / b.v : 0, r5 = lr(1);
+      const absorption = (rvol || 1) * Math.abs(flow5) * Math.max(0, 1 - Math.min(1, Math.abs(r5) / rvs)) * (flow5 < 0 && r5 >= 0 ? 1 : flow5 > 0 && r5 <= 0 ? -1 : 0);
       let spyRet = null; if (spyByT) { const a = spyByT.get(b.t), bb = spyByT.get(bars[ix[Math.max(0, k - 12)]].t); if (a && bb) spyRet = Math.log(a / bb); }
+      while (hp + 1 < H.length && H[hp + 1].t <= b.t) hp++; const hs = H.length && H[hp].t <= b.t && b.t - H[hp].t < 45 * 6e4 ? H[hp] : null;
+      const d = v => hs && Number.isFinite(v) ? Math.log(b.c / v) / rvs : NaN;
       const x = [lr(1), lr(3), lr(6), lr(12), Math.log(b.c / open), prevDay ? Math.log(open / prevDay.c) : 0, rv1, rvd, rv1 && rvd ? rv1 / rvd : 1, hi > lo ? (b.c - lo) / (hi - lo) : 0.5,
-        vv ? (b.c / (pv / vv) - 1) / (rv1 || 1e-3) : 0, slotMean ? b.v / slotMean : null, v30 ? Q.sum(s30) / v30 : 0, b.mins, prevDay ? Math.log(b.c / prevDay.h) / (rvd || 1e-3) : null, prevDay ? Math.log(b.c / prevDay.l) / (rvd || 1e-3) : null, spyRet];
-      const fwd = {}; for (const H of horizons) fwd[H] = k + H < ix.length ? Math.log(bars[ix[k + H]].c / b.c) : null;
-      rows.push({ t: b.t, day, mins: b.mins, x, fwd, px: b.c, rv: rv1 });
+        vv ? (b.c / (pv / vv) - 1) / rvs : 0, rvol, b.mins, prevDay ? Math.log(b.c / prevDay.h) / (rvd || 1e-3) : null, prevDay ? Math.log(b.c / prevDay.l) / (rvd || 1e-3) : null, spyRet,
+        v6 ? sumWin(sigs, 6) / v6 : 0, v12 ? sumWin(sigs, 12) / v12 : 0, vv ? cumSig / vv : 0, absorption, vz, (b.h - b.l) / atr, b.h > b.l ? (b.c - b.l) / (b.h - b.l) : 0.5, Math.log(hi / b.c) / rvs, Math.log(b.c / lo) / rvs,
+        hs ? hs.gex : NaN, hs ? hs.map : NaN, d(hs?.flip), d(hs?.cw), d(hs?.pw), hs && Number.isFinite(hs.iv) ? hs.iv / 100 : NaN, hs && Number.isFinite(hs.iv) && rvd ? (hs.iv / 100) / (rvd * Math.sqrt(78 * 252)) : NaN, hs ? (hs.gaiUp === 'SETUP' ? 1 : hs.gaiUp === 'TRAP' ? -1 : 0) : NaN];
+      const fwd = {}, hold = {}; for (const Hh of horizons) { if (k + Hh < ix.length) { fwd[Hh] = Math.log(bars[ix[k + Hh]].c / b.c); let mx = 0; for (let q = k + 1; q <= k + Hh; q++) mx = Math.max(mx, Math.abs(Math.log(bars[ix[q]].h / b.c)), Math.abs(Math.log(bars[ix[q]].l / b.c))); hold[Hh] = mx / (rvs * Math.sqrt(Hh)); } else { fwd[Hh] = null; hold[Hh] = null; } }
+      rows.push({ t: b.t, day, mins: b.mins, x, fwd, hold, px: b.c, rv: rv1, hasOpt: !!hs });
     });
     ix.forEach(i => { const b = bars[i]; (slotHist.get(b.mins) || slotHist.set(b.mins, []).get(b.mins)).push(b.v); });
     prevDay = { c: bars[ix[ix.length - 1]].c, h: hi, l: lo };
@@ -809,7 +821,7 @@ Q.buildIntradayDataset = (bars, { horizons = [6, 12, 24], spy = null } = {}) => 
 };
 /* Walk-forward conformalised quantile GBM (CQR) vs volatility baseline; returns champion + live prediction */
 Q.mlRangeModel = (rows, H, { qs = [0.05, 0.1, 0.25, 0.5, 0.75, 0.9, 0.95], nTrees = 70 } = {}) => {
-  const data = rows.filter(r => r.fwd[H] != null && r.rv != null); if (data.length < 600) return { error: `need ≥600 samples, have ${data.length}` };
+  rows = rows; const data = rows.filter(r => r.fwd[H] != null && r.rv != null); if (data.length < 600) return { error: `need ≥600 samples, have ${data.length}` };
   const n = data.length, nTr = Math.floor(n * 0.6), nCal = Math.floor(n * 0.2);
   const tr = data.slice(0, nTr), ca = data.slice(nTr, nTr + nCal), te = data.slice(nTr + nCal);
   const models = {}; const zOf = r => r.fwd[H] / (r.rv * Math.sqrt(H)); // volatility-normalised target → scale-free, robust to regime shifts
@@ -831,12 +843,18 @@ Q.mlRangeModel = (rows, H, { qs = [0.05, 0.1, 0.25, 0.5, 0.75, 0.9, 0.95], nTree
   const dirM = Q.gbmFit(tr.map(r => r.x), tr.map(r => r.fwd[H] > 0 ? 1 : 0), { loss: 'logistic', nTrees: 60 });
   const pT = te.map(r => dirM.predict(r.x)), yT = te.map(r => r.fwd[H] > 0 ? 1 : 0), clim = Q.mean(tr.map(r => r.fwd[H] > 0 ? 1 : 0));
   const brier = Q.mean(pT.map((p, i) => (p - yT[i]) ** 2)), brier0 = Q.mean(yT.map(v => (clim - v) ** 2)), auc = Q.auc(pT, yT);
+  // range-hold classifier: P(price stays within ±1.5σ_H over the next H bars) — the probability a grid's band holds
+  const hy = r => (r.hold[H] != null && r.hold[H] < 1.5 ? 1 : 0); const trH = tr.filter(r => r.hold[H] != null), teH = te.filter(r => r.hold[H] != null);
+  const holdM = trH.length > 300 ? Q.gbmFit(trH.map(r => r.x), trH.map(hy), { loss: 'logistic', nTrees: 60 }) : null; let hold = null;
+  if (holdM && teH.length > 50) { const pH = teH.map(r => holdM.predict(r.x)), yH = teH.map(hy), base0 = Q.mean(trH.map(hy)); const bH = Q.mean(pH.map((p, i) => (p - yH[i]) ** 2)), bH0 = Q.mean(yH.map(v => (base0 - v) ** 2));
+    hold = { auc: Q.auc(pH, yH), brier: bH, brier0: bH0, skill: 1 - bH / bH0, base: base0, valid: Q.auc(pH, yH) > 0.55 && bH < bH0 }; }
+  const optRows = rows.filter(r => r.hasOpt).length;
   const imp = Q.FEATURES.map((f, j) => [f, Q.mean(qs.map(a => models[a].importance[j] || 0))]).sort((a, b) => b[1] - a[1]);
   const champion = plM < plB && Math.abs(cov.gbm[0.9] - 0.9) <= Math.abs(cov.base[0.9] - 0.9) + 0.03 ? 'GBM-quantile (CQR)' : 'Volatility baseline'; // must win on loss AND keep calibration
-  return { H, n, nTest: te.length, pinballGbm: plM, pinballBase: plB, coverage: cov, adj, champion, dir: { brier, brier0, auc, skill: 1 - brier / brier0, valid: auc > 0.53 && brier < brier0 }, importance: imp,
+  return { H, n, nTest: te.length, hold, optRows, pinballGbm: plM, pinballBase: plB, coverage: cov, adj, champion, dir: { brier, brier0, auc, skill: 1 - brier / brier0, valid: auc > 0.53 && brier < brier0 }, importance: imp,
     predictLive(lastRow) { const p = pred(lastRow), s = lastRow.rv * Math.sqrt(H); const useG = champion.startsWith('GBM');
       const q = a => useG ? p[a] : bq[a] * s; const band = (lo, hi, L) => useG ? [p[lo] - adj[L] * s, p[hi] + adj[L] * s] : [q(lo), q(hi)];
-      return { median: q(0.5), b50: band(0.25, 0.75, 0.5), b80: band(0.1, 0.9, 0.8), b90: band(0.05, 0.95, 0.9), pUp: dirM.predict(lastRow.x) }; } };
+      return { median: q(0.5), b50: band(0.25, 0.75, 0.5), b80: band(0.1, 0.9, 0.8), b90: band(0.05, 0.95, 0.9), pUp: dirM.predict(lastRow.x), pHold: holdM ? holdM.predict(lastRow.x) : null }; } };
 };
 
 /* =================== AI GRID PLANNER =================== */
@@ -1471,7 +1489,8 @@ async function loadFeed() {
   if (!FEEDCFG.base) { S.feed = null; return; }
   try { const b = FEEDCFG.base.replace(/\/$/, ''); const r = await fetch(`${b}/${S.sym}.json?t=${Math.floor(Date.now() / 30000)}`); if (!r.ok) throw new Error('HTTP ' + r.status);
     const f = await r.json(); if (f.error) throw new Error(f.error); S.feed = { ...f, fetchedAt: Date.now() }; if (!OPTCFG.key) refreshOptions(true);
-    if (!S.feedBars || S.feedBars.sym !== S.sym || Date.now() - S.feedBars.at > 10 * 6e4) { try { const rb = await fetch(`${b}/${S.sym}.bars5.json?t=${Math.floor(Date.now() / 6e5)}`); if (rb.ok) { const j = await rb.json(); S.feedBars = { sym: S.sym, at: Date.now(), bars: j.bars.map(x => ({ t: x[0], o: x[1], h: x[2], l: x[3], c: x[4], v: x[5] })) }; } } catch { } }
+    if (!S.feedBars || S.feedBars.sym !== S.sym || Date.now() - S.feedBars.at > 10 * 6e4) { try { const rb = await fetch(`${b}/${S.sym}.bars5.json?t=${Math.floor(Date.now() / 6e5)}`); if (rb.ok) { const j = await rb.json(); S.feedBars = { sym: S.sym, at: Date.now(), bars: j.bars.map(x => ({ t: x[0], o: x[1], h: x[2], l: x[3], c: x[4], v: x[5] })) }; } } catch { }
+      try { const rh = await fetch(`${b}/${S.sym}.hist.json?t=${Math.floor(Date.now() / 6e5)}`); S.feedHist = rh.ok ? { sym: S.sym, ...(await rh.json()) } : null; } catch { S.feedHist = null; } }
   } catch (e) { S.feed = { error: e.message }; }
 }
 /* GEX score fallback from the browser options chain (same formula as the portal: net/gross dealer $Γ) */
@@ -1487,7 +1506,7 @@ async function runML() {
   else { try { const hb = await HL.candles(venueSym(), '5m', 5000); bars = hb.filter(b => Q.usSession(b.t) === 'RTH'); src = 'Hyperliquid perp 5-min bars, US regular hours (fallback — connect the engine feed for stock data)'; } catch (e) { S.ml = { error: e.message }; return; } }
   const nb = bars.map(b => { const p = Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }).formatToParts(new Date(b.t)).map(x => [x.type, x.value]));
     return { ...b, day: `${p.year}-${p.month}-${p.day}`, mins: (+p.hour % 24) * 60 + +p.minute }; }).filter(b => b.mins >= 570 && b.mins < 960);
-  const rows = Q.buildIntradayDataset(nb, { horizons: [6, 12, 24] }); const out = { src, n: rows.length, models: {} };
+  const hist = S.feedHist?.sym === S.sym ? S.feedHist : null; const rows = Q.buildIntradayDataset(nb, { horizons: [6, 12, 24], hist }); const out = { src, n: rows.length, optRows: rows.filter(r => r.hasOpt).length, models: {} };
   for (const H of [6, 12, 24]) { await sleep(0); const m = Q.mlRangeModel(rows, H, { nTrees: 60 }); out.models[H] = m; if (!m.error) m.live = m.predictLive(rows[rows.length - 1]); }
   S.ml = out; S.mlT = Date.now(); log(`ML retrained on ${rows.length} samples (${src})`);
 }
@@ -1584,9 +1603,9 @@ function R_plan() {
 }
 function R_mlx() { // ML section appended to Model Performance tab
   const m = S.ml; if (!m || !m.models) return panel('Gradient-boosted ML models', `<div class="note">${m?.error ? esc(m.error) : 'training…'}</div>`);
-  const rows = Object.entries(m.models).map(([H, x]) => x.error ? `<tr><td>${ML_H[H]}</td><td colspan="8" class="mu">${esc(x.error)}</td></tr>` : `<tr><td>${ML_H[H]}</td><td style="text-align:left">${x.champion}</td><td>${fmt(x.pinballGbm * 1e4, 2)}</td><td>${fmt(x.pinballBase * 1e4, 2)}</td><td>${pct(x.coverage.gbm[0.9], 0)} / ${pct(x.coverage.base[0.9], 0)}</td><td>${pct(x.coverage.gbm[0.8], 0)} / ${pct(x.coverage.base[0.8], 0)}</td><td>${fmt(x.dir.auc, 3)}</td><td>${sgn(x.dir.skill * 100, 1)}%</td><td>${x.dir.valid ? '<span class="up">used</span>' : '<span class="mu">off</span>'}</td></tr>`);
+  const rows = Object.entries(m.models).map(([H, x]) => x.error ? `<tr><td>${ML_H[H]}</td><td colspan="10" class="mu">${esc(x.error)}</td></tr>` : `<tr><td>${ML_H[H]}</td><td style="text-align:left">${x.champion}</td><td>${x.hold ? x.hold.auc.toFixed(3) : '—'}</td><td>${x.hold ? sgn(x.hold.skill * 100, 1) + '%' : '—'}</td><td>${fmt(x.pinballGbm * 1e4, 2)}</td><td>${fmt(x.pinballBase * 1e4, 2)}</td><td>${pct(x.coverage.gbm[0.9], 0)} / ${pct(x.coverage.base[0.9], 0)}</td><td>${pct(x.coverage.gbm[0.8], 0)} / ${pct(x.coverage.base[0.8], 0)}</td><td>${fmt(x.dir.auc, 3)}</td><td>${sgn(x.dir.skill * 100, 1)}%</td><td>${x.dir.valid ? '<span class="up">used</span>' : '<span class="mu">off</span>'}</td></tr>`);
   const imp = m.models[12] && !m.models[12].error ? m.models[12].importance.slice(0, 10).map(([k, v]) => `<tr><td>${k}</td><td><div class="bar"><i style="width:${(v * 100).toFixed(0)}%;background:var(--ac)"></i></div></td><td>${pct(v, 0)}</td></tr>`) : [];
-  return `<div class="cols">${panel('Gradient-boosted quantile + direction models (walk-forward, conformal)', tbl(['Horizon', 'Champion', 'Pinball GBM ×1e4', 'Pinball baseline', 'Cov 90% GBM/base', 'Cov 80% GBM/base', 'Dir AUC', 'Brier skill', 'Direction'], rows) + `<div class="note">Data: ${esc(m.src)} · ${m.n} samples · trained ${ago(S.mlT)}. Train 60% / calibrate 20% / test 20% (time-ordered, no shuffling). GBM must beat the volatility baseline on test pinball AND stay calibrated to become champion; direction is used only if AUC > 0.53 and Brier beats climatology. GEX/MAP/GAI history features join once the engine has logged ~60 sessions.</div>`)}${panel('What the 1h model relies on (feature importance)', tbl(['Feature', '', 'Share'], imp))}</div>`;
+  return `<div class="cols">${panel('Gradient-boosted quantile + direction models (walk-forward, conformal)', tbl(['Horizon', 'Champion', 'Range-hold AUC', 'Range-hold skill', 'Pinball GBM ×1e4', 'Pinball baseline', 'Cov 90% GBM/base', 'Cov 80% GBM/base', 'Dir AUC', 'Brier skill', 'Direction'], rows) + `<div class="note">Data: ${esc(m.src)} · ${m.n} samples · ${m.optRows || 0} with options/gamma history (engine) · 33 features: price/vol, order flow (tick-signed tape, cumulative delta, absorption, effort-vs-result), options/gamma (GEX, MAP, flip & wall distances, IV, GAI) · trained ${ago(S.mlT)}. Train 60% / calibrate 20% / test 20% (time-ordered, no shuffling). GBM must beat the volatility baseline on test pinball AND stay calibrated to become champion; direction is used only if AUC > 0.53 and Brier beats climatology. GEX/MAP/GAI history features join once the engine has logged ~60 sessions.</div>`)}${panel('What the 1h model relies on (feature importance)', tbl(['Feature', '', 'Share'], imp) + '<div class="note">Range-hold model = P(price stays within ±1.5σ over the horizon): the probability a grid band survives. Used when AUC > 0.55 and it beats the base rate.</div>')}</div>`;
 }
 
 /* ===== GEX Board: every engine ticker — GEX, direction, range, grid parameters ===== */
@@ -1848,7 +1867,7 @@ function probsNow() {
   const step = p?.step ?? S.cfg.step, target = p?.target ?? S.cfg.target;
   const P2 = Q.gridProbabilities(S.sim, { S0: px, upper, lower, firstBid: px * (1 - step / 100), firstAsk: px * (1 + step / 100), targetPct: target, steps: 120 });
   const P4 = Q.gridProbabilities(S.sim, { S0: px, upper, lower, firstBid: px * (1 - step / 100), firstAsk: px * (1 + step / 100), targetPct: target, steps: 240 });
-  const dir = Object.fromEntries(Object.entries(S.ml?.models || {}).filter(([, m]) => !m.error && m.live).map(([H, m]) => [ML_H[H], { pUp: m.live.pUp, auc: m.dir.auc, valid: m.dir.valid, b80: m.live.b80 }]));
+  const dir = Object.fromEntries(Object.entries(S.ml?.models || {}).filter(([, m]) => !m.error && m.live).map(([H, m]) => [ML_H[H], { pUp: m.live.pUp, auc: m.dir.auc, valid: m.dir.valid, b80: m.live.b80, pHold: m.live.pHold, hold: m.hold }]));
   return { P2, P4, upper, lower, step, target, dir, fromPlan: !!p };
 }
 function R_extra() {
@@ -1861,7 +1880,7 @@ function R_extra() {
     ${tbl(['When', 'Timeframe', 'Pattern', 'Bias', 'Strength', 'Evidence'], P.all.slice(0, 14).map(e => `<tr><td>${e.when}</td><td>${e.tf}</td><td><b>${esc(e.name)}</b></td><td class="${col(e.bias)}">${e.bias > 0 ? 'BULLISH' : e.bias < 0 ? 'BEARISH' : 'NEUTRAL'}</td><td>${pct(e.strength, 0)}</td><td style="text-align:left;white-space:normal">${esc(e.why)}</td></tr>`))}
     <div class="note">Absorption = heavy one-sided aggression that price doesn't follow (the passive side is absorbing). Distribution / accumulation = price at highs / lows while cumulative delta diverges. Upthrust / spring = failed breakout / breakdown on volume. Live events use 1-min bars built from the Hyperliquid tape; engine events use the stock's 5-min bars with same-slot RVOL.</div>`;
   const pr = !PR ? '<div class="note">waiting for forecast paths…</div>' : `<div class="kpis">${kpi('P(touch grid top) 2h / 4h', `${pct(PR.P2.pTop, 0)} / ${pct(PR.P4.pTop, 0)}`)}${kpi('P(touch grid bottom) 2h / 4h', `${pct(PR.P2.pBottom, 0)} / ${pct(PR.P4.pBottom, 0)}`)}${kpi('P(stays inside range) 2h / 4h', `${pct(PR.P2.pInside, 0)} / ${pct(PR.P4.pInside, 0)}`)}${kpi('P(≥1 round trip) 2h / 4h', `${pct(PR.P2.pRoundTrip, 0)} / ${pct(PR.P4.pRoundTrip, 0)}`)}${kpi('P(above now at 4h)', pct(PR.P4.pUpAtEnd, 0))}</div>
-    ${tbl(['ML horizon', 'P(up)', 'Reliability (test AUC)', 'Used?', '80% range'], Object.entries(PR.dir).map(([h, d]) => `<tr><td>${h}</td><td>${pct(d.pUp, 0)}</td><td>${d.auc.toFixed(3)} ${d.auc > 0.55 ? '<span class="up">good</span>' : d.auc > 0.52 ? '<span class="wa">weak</span>' : '<span class="dn">coin-flip</span>'}</td><td>${d.valid ? '<span class="up">yes</span>' : '<span class="mu">no — below bar</span>'}</td><td>${fp(mid() * Math.exp(d.b80[0]))} – ${fp(mid() * Math.exp(d.b80[1]))}</td></tr>`))}
+    ${tbl(['ML horizon', 'P(range holds ±1.5σ)', 'Range-hold AUC', 'P(up)', 'Direction AUC', 'Used?', '80% range'], Object.entries(PR.dir).map(([h, d]) => `<tr><td>${h}</td><td>${d.pHold != null ? pct(d.pHold, 0) : '—'} <span class="mu">(base ${d.hold ? pct(d.hold.base, 0) : '—'})</span></td><td>${d.hold ? d.hold.auc.toFixed(3) + (d.hold.valid ? ' <span class="up">good</span>' : ' <span class="mu">weak</span>') : '—'}</td><td>${pct(d.pUp, 0)}</td><td>${d.auc.toFixed(3)} ${d.auc > 0.55 ? '<span class="up">good</span>' : d.auc > 0.52 ? '<span class="wa">weak</span>' : '<span class="dn">coin-flip</span>'}</td><td>${d.valid ? '<span class="up">yes</span>' : '<span class="mu">no — below bar</span>'}</td><td>${fp(mid() * Math.exp(d.b80[0]))} – ${fp(mid() * Math.exp(d.b80[1]))}</td></tr>`))}
     <div class="note">Range ${fp(PR.lower)} – ${fp(PR.upper)} ${PR.fromPlan ? '(your AI plan)' : '(forecast 90% band)'}, step ${PR.step.toFixed(3)}%, target ${PR.target.toFixed(3)}%. Path probabilities come from 400 calibrated GARCH-FHS simulations; P(up) from the gradient-boosted classifier, shown with its out-of-sample AUC (0.5 = coin flip).</div>`;
   return `<div class="cols">${panel('Regime & grid suitability', reg)}${panel('Probabilities (ML + simulation)', pr)}</div>${panel('Absorption / distribution patterns', pat)}`;
 }

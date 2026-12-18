@@ -656,31 +656,43 @@ Q.gbmFit = (X, y, { loss = 'quantile', alpha = 0.5, nTrees = 80, depth = 3, lr =
 Q.auc = (p, y) => { const pos = [], neg = []; p.forEach((v, i) => (y[i] ? pos : neg).push(v)); if (!pos.length || !neg.length) return 0.5; let s = 0; const ns = [...neg].sort((a, b) => a - b);
   for (const v of pos) { let lo = 0, hi = ns.length; while (lo < hi) { const m = (lo + hi) >> 1; if (ns[m] < v) lo = m + 1; else hi = m; } let eq = lo; while (eq < ns.length && ns[eq] === v) eq++; s += lo + (eq - lo) / 2; } return s / (pos.length * neg.length); };
 
-/* Intraday feature set from regular-session 5-minute bars (causal: every feature uses only bars ≤ t) */
-Q.FEATURES = ['ret_5m', 'ret_15m', 'ret_30m', 'ret_1h', 'ret_day', 'gap', 'rv_1h', 'rv_day', 'rv_ratio', 'pos_in_range', 'vwap_dist', 'rvol_slot', 'tape_30m', 'tod', 'pdh_dist', 'pdl_dist', 'spy_ret_1h'];
-Q.buildIntradayDataset = (bars, { horizons = [6, 12, 24], spy = null } = {}) => {
-  // bars: [{t, day, mins, o,h,l,c,v}] sorted; returns rows with features + forward returns per horizon (same day only)
+/* Intraday feature set (causal: every feature uses only data ≤ t).
+   Price/vol · order flow (tick-signed tape, cumulative delta, absorption, effort-vs-result) · options/gamma (GEX, MAP, flip & wall
+   distances, IV — joined from the engine's 15-min history when available). */
+Q.FEATURES = ['ret_5m', 'ret_15m', 'ret_30m', 'ret_1h', 'ret_day', 'gap', 'rv_1h', 'rv_day', 'rv_ratio', 'pos_in_range', 'vwap_dist', 'rvol_slot', 'tod', 'pdh_dist', 'pdl_dist', 'spy_ret_1h',
+  'tape_30m', 'tape_1h', 'cd_slope_day', 'absorption', 'vol_z', 'range_atr', 'close_pos', 'hod_dist', 'lod_dist',
+  'gex_norm', 'map_score', 'flip_dist', 'callwall_dist', 'putwall_dist', 'iv_front', 'iv_rv', 'gai_up_setup'];
+Q.parseHist = h => { if (!h || !h.rows) return []; const ix = Object.fromEntries(h.cols.map((c, i) => [c, i])); const num = v => v === '' || v == null ? NaN : +v;
+  return h.rows.map(r => ({ t: Date.parse(r[ix.ts]), gex: num(r[ix.gex_norm]), map: num(r[ix.map_score]), flip: num(r[ix.flip]), cw: num(r[ix.call_wall]), pw: num(r[ix.put_wall]), iv: num(r[ix.atm_iv_front]), gaiUp: r[ix.gai_up] })).filter(x => x.t > 0).sort((a, b) => a.t - b.t); };
+Q.buildIntradayDataset = (bars, { horizons = [6, 12, 24], spy = null, hist = null } = {}) => {
   const byDay = new Map(); bars.forEach((b, i) => { (byDay.get(b.day) || byDay.set(b.day, []).get(b.day)).push(i); });
   const days = [...byDay.keys()].sort(); const slotHist = new Map(); const rows = [];
-  const spyByT = spy ? new Map(spy.map(b => [b.t, b.c])) : null;
+  const spyByT = spy ? new Map(spy.map(b => [b.t, b.c])) : null; const H = hist ? Q.parseHist(hist) : []; let hp = 0;
   let prevDay = null;
   for (const day of days) {
-    const ix = byDay.get(day); const open = bars[ix[0]].o; let pv = 0, vv = 0, hi = -Infinity, lo = Infinity, sign = 0, last = prevDay ? prevDay.c : null;
-    const sigs = [];
+    const ix = byDay.get(day); const open = bars[ix[0]].o; let pv = 0, vv = 0, hi = -Infinity, lo = Infinity, sign = 0, last = prevDay ? prevDay.c : null, cumSig = 0;
+    const sigs = [], vols = [], rngs = [];
     ix.forEach((i, k) => {
       const b = bars[i]; pv += (b.h + b.l + b.c) / 3 * b.v; vv += b.v; hi = Math.max(hi, b.h); lo = Math.min(lo, b.l);
-      const s0 = last == null ? 0 : Math.sign(b.c - last); if (s0) sign = s0; last = b.c; sigs.push(sign * b.v);
+      const s0 = last == null ? 0 : Math.sign(b.c - last); if (s0) sign = s0; last = b.c; const sg = sign * b.v; sigs.push(sg); vols.push(b.v); rngs.push(b.h - b.l); cumSig += sg;
       const c = j => bars[ix[Math.max(0, k - j)]].c; const lr = j => Math.log(b.c / c(j));
       const rets = []; for (let q = Math.max(1, k - 11); q <= k; q++) rets.push(Math.log(bars[ix[q]].c / bars[ix[q - 1]].c));
       const retsD = []; for (let q = 1; q <= k; q++) retsD.push(Math.log(bars[ix[q]].c / bars[ix[q - 1]].c));
-      const rv1 = rets.length > 2 ? Q.std(rets) : null, rvd = retsD.length > 5 ? Q.std(retsD) : rv1;
-      const sh = slotHist.get(b.mins) || []; const slotMean = sh.length >= 5 ? Q.mean(sh.slice(-20)) : null;
-      const s30 = sigs.slice(-6), v30 = ix.slice(Math.max(0, k - 5), k + 1).reduce((a, q) => a + bars[q].v, 0);
+      const rv1 = rets.length > 2 ? Q.std(rets) : null, rvd = retsD.length > 5 ? Q.std(retsD) : rv1, rvs = rv1 || 1e-3;
+      const sh = slotHist.get(b.mins) || []; const slotMean = sh.length >= 5 ? Q.mean(sh.slice(-20)) : null; const rvol = slotMean ? b.v / slotMean : null;
+      const sumWin = (arr, n) => Q.sum(arr.slice(-n)); const v6 = sumWin(vols, 6), v12 = sumWin(vols, 12);
+      const vw = vols.slice(-20), vz = vw.length > 5 ? (b.v - Q.mean(vw)) / (Q.std(vw) || 1) : 0; const atr = Q.mean(rngs.slice(-12)) || (b.h - b.l) || 1e-9;
+      const flow5 = b.v ? sg / b.v : 0, r5 = lr(1);
+      const absorption = (rvol || 1) * Math.abs(flow5) * Math.max(0, 1 - Math.min(1, Math.abs(r5) / rvs)) * (flow5 < 0 && r5 >= 0 ? 1 : flow5 > 0 && r5 <= 0 ? -1 : 0);
       let spyRet = null; if (spyByT) { const a = spyByT.get(b.t), bb = spyByT.get(bars[ix[Math.max(0, k - 12)]].t); if (a && bb) spyRet = Math.log(a / bb); }
+      while (hp + 1 < H.length && H[hp + 1].t <= b.t) hp++; const hs = H.length && H[hp].t <= b.t && b.t - H[hp].t < 45 * 6e4 ? H[hp] : null;
+      const d = v => hs && Number.isFinite(v) ? Math.log(b.c / v) / rvs : NaN;
       const x = [lr(1), lr(3), lr(6), lr(12), Math.log(b.c / open), prevDay ? Math.log(open / prevDay.c) : 0, rv1, rvd, rv1 && rvd ? rv1 / rvd : 1, hi > lo ? (b.c - lo) / (hi - lo) : 0.5,
-        vv ? (b.c / (pv / vv) - 1) / (rv1 || 1e-3) : 0, slotMean ? b.v / slotMean : null, v30 ? Q.sum(s30) / v30 : 0, b.mins, prevDay ? Math.log(b.c / prevDay.h) / (rvd || 1e-3) : null, prevDay ? Math.log(b.c / prevDay.l) / (rvd || 1e-3) : null, spyRet];
-      const fwd = {}; for (const H of horizons) fwd[H] = k + H < ix.length ? Math.log(bars[ix[k + H]].c / b.c) : null;
-      rows.push({ t: b.t, day, mins: b.mins, x, fwd, px: b.c, rv: rv1 });
+        vv ? (b.c / (pv / vv) - 1) / rvs : 0, rvol, b.mins, prevDay ? Math.log(b.c / prevDay.h) / (rvd || 1e-3) : null, prevDay ? Math.log(b.c / prevDay.l) / (rvd || 1e-3) : null, spyRet,
+        v6 ? sumWin(sigs, 6) / v6 : 0, v12 ? sumWin(sigs, 12) / v12 : 0, vv ? cumSig / vv : 0, absorption, vz, (b.h - b.l) / atr, b.h > b.l ? (b.c - b.l) / (b.h - b.l) : 0.5, Math.log(hi / b.c) / rvs, Math.log(b.c / lo) / rvs,
+        hs ? hs.gex : NaN, hs ? hs.map : NaN, d(hs?.flip), d(hs?.cw), d(hs?.pw), hs && Number.isFinite(hs.iv) ? hs.iv / 100 : NaN, hs && Number.isFinite(hs.iv) && rvd ? (hs.iv / 100) / (rvd * Math.sqrt(78 * 252)) : NaN, hs ? (hs.gaiUp === 'SETUP' ? 1 : hs.gaiUp === 'TRAP' ? -1 : 0) : NaN];
+      const fwd = {}, hold = {}; for (const Hh of horizons) { if (k + Hh < ix.length) { fwd[Hh] = Math.log(bars[ix[k + Hh]].c / b.c); let mx = 0; for (let q = k + 1; q <= k + Hh; q++) mx = Math.max(mx, Math.abs(Math.log(bars[ix[q]].h / b.c)), Math.abs(Math.log(bars[ix[q]].l / b.c))); hold[Hh] = mx / (rvs * Math.sqrt(Hh)); } else { fwd[Hh] = null; hold[Hh] = null; } }
+      rows.push({ t: b.t, day, mins: b.mins, x, fwd, hold, px: b.c, rv: rv1, hasOpt: !!hs });
     });
     ix.forEach(i => { const b = bars[i]; (slotHist.get(b.mins) || slotHist.set(b.mins, []).get(b.mins)).push(b.v); });
     prevDay = { c: bars[ix[ix.length - 1]].c, h: hi, l: lo };
@@ -689,7 +701,7 @@ Q.buildIntradayDataset = (bars, { horizons = [6, 12, 24], spy = null } = {}) => 
 };
 /* Walk-forward conformalised quantile GBM (CQR) vs volatility baseline; returns champion + live prediction */
 Q.mlRangeModel = (rows, H, { qs = [0.05, 0.1, 0.25, 0.5, 0.75, 0.9, 0.95], nTrees = 70 } = {}) => {
-  const data = rows.filter(r => r.fwd[H] != null && r.rv != null); if (data.length < 600) return { error: `need ≥600 samples, have ${data.length}` };
+  rows = rows; const data = rows.filter(r => r.fwd[H] != null && r.rv != null); if (data.length < 600) return { error: `need ≥600 samples, have ${data.length}` };
   const n = data.length, nTr = Math.floor(n * 0.6), nCal = Math.floor(n * 0.2);
   const tr = data.slice(0, nTr), ca = data.slice(nTr, nTr + nCal), te = data.slice(nTr + nCal);
   const models = {}; const zOf = r => r.fwd[H] / (r.rv * Math.sqrt(H)); // volatility-normalised target → scale-free, robust to regime shifts
@@ -711,12 +723,18 @@ Q.mlRangeModel = (rows, H, { qs = [0.05, 0.1, 0.25, 0.5, 0.75, 0.9, 0.95], nTree
   const dirM = Q.gbmFit(tr.map(r => r.x), tr.map(r => r.fwd[H] > 0 ? 1 : 0), { loss: 'logistic', nTrees: 60 });
   const pT = te.map(r => dirM.predict(r.x)), yT = te.map(r => r.fwd[H] > 0 ? 1 : 0), clim = Q.mean(tr.map(r => r.fwd[H] > 0 ? 1 : 0));
   const brier = Q.mean(pT.map((p, i) => (p - yT[i]) ** 2)), brier0 = Q.mean(yT.map(v => (clim - v) ** 2)), auc = Q.auc(pT, yT);
+  // range-hold classifier: P(price stays within ±1.5σ_H over the next H bars) — the probability a grid's band holds
+  const hy = r => (r.hold[H] != null && r.hold[H] < 1.5 ? 1 : 0); const trH = tr.filter(r => r.hold[H] != null), teH = te.filter(r => r.hold[H] != null);
+  const holdM = trH.length > 300 ? Q.gbmFit(trH.map(r => r.x), trH.map(hy), { loss: 'logistic', nTrees: 60 }) : null; let hold = null;
+  if (holdM && teH.length > 50) { const pH = teH.map(r => holdM.predict(r.x)), yH = teH.map(hy), base0 = Q.mean(trH.map(hy)); const bH = Q.mean(pH.map((p, i) => (p - yH[i]) ** 2)), bH0 = Q.mean(yH.map(v => (base0 - v) ** 2));
+    hold = { auc: Q.auc(pH, yH), brier: bH, brier0: bH0, skill: 1 - bH / bH0, base: base0, valid: Q.auc(pH, yH) > 0.55 && bH < bH0 }; }
+  const optRows = rows.filter(r => r.hasOpt).length;
   const imp = Q.FEATURES.map((f, j) => [f, Q.mean(qs.map(a => models[a].importance[j] || 0))]).sort((a, b) => b[1] - a[1]);
   const champion = plM < plB && Math.abs(cov.gbm[0.9] - 0.9) <= Math.abs(cov.base[0.9] - 0.9) + 0.03 ? 'GBM-quantile (CQR)' : 'Volatility baseline'; // must win on loss AND keep calibration
-  return { H, n, nTest: te.length, pinballGbm: plM, pinballBase: plB, coverage: cov, adj, champion, dir: { brier, brier0, auc, skill: 1 - brier / brier0, valid: auc > 0.53 && brier < brier0 }, importance: imp,
+  return { H, n, nTest: te.length, hold, optRows, pinballGbm: plM, pinballBase: plB, coverage: cov, adj, champion, dir: { brier, brier0, auc, skill: 1 - brier / brier0, valid: auc > 0.53 && brier < brier0 }, importance: imp,
     predictLive(lastRow) { const p = pred(lastRow), s = lastRow.rv * Math.sqrt(H); const useG = champion.startsWith('GBM');
       const q = a => useG ? p[a] : bq[a] * s; const band = (lo, hi, L) => useG ? [p[lo] - adj[L] * s, p[hi] + adj[L] * s] : [q(lo), q(hi)];
-      return { median: q(0.5), b50: band(0.25, 0.75, 0.5), b80: band(0.1, 0.9, 0.8), b90: band(0.05, 0.95, 0.9), pUp: dirM.predict(lastRow.x) }; } };
+      return { median: q(0.5), b50: band(0.25, 0.75, 0.5), b80: band(0.1, 0.9, 0.8), b90: band(0.05, 0.95, 0.9), pUp: dirM.predict(lastRow.x), pHold: holdM ? holdM.predict(lastRow.x) : null }; } };
 };
 
 /* =================== AI GRID PLANNER =================== */
