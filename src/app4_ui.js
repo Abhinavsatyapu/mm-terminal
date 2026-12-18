@@ -388,7 +388,7 @@ async function checkUpdate() {
       d.textContent = 'New version of MM-Terminal available — tap to update'; d.onclick = () => location.replace(location.pathname + '?v=' + m[1]); document.body.appendChild(d); } } catch { }
 }
 setTimeout(checkUpdate, 5000); setInterval(checkUpdate, 120000); document.addEventListener('visibilitychange', () => { if (!document.hidden) checkUpdate(); });
-function attachHBars() { hbar($('nav')); document.querySelectorAll('#main .scroll').forEach(hbar); }
+function attachHBars() { document.querySelectorAll('#main .scroll').forEach(hbar); }
 window.addEventListener('resize', () => setTimeout(attachHBars, 50));
 function renderActive(force = true) {
   const main = $('main'); if (!S.cfg) return;
