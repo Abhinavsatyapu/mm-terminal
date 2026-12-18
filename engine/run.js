@@ -150,7 +150,10 @@ async function cycle() {
   const now = Date.now(); let spyAt = null, spy = null; const uw = await uwAlerts();
   try { const s1 = (await yahoo("SPY", "1d", "1m")).filter(b => b.day === nyParts(now).day); if (s1.length) { const o = s1[0].open; spyAt = m => { const b = [...s1].reverse().find(x => x.mins <= m); return b ? (b.close / o - 1) * 100 : null; }; spy = { last: s1[s1.length - 1].close, chg: (s1[s1.length - 1].close / o - 1) * 100 }; } } catch { }
   const rows = [], errors = {};
-  for (const t of TICKERS) { try { rows.push(await one(t, spyAt, now, uw)); } catch (e) { errors[t] = e.message; } await sleep(400); }
+  let qi = 0; const CONC = +(process.env.CONCURRENCY || 4), CAP = +(process.env.TICKER_TIMEOUT_MS || 45000);
+  await Promise.all(Array.from({ length: CONC }, async () => { while (qi < TICKERS.length) { const t = TICKERS[qi++];
+    try { rows.push(await Promise.race([one(t, spyAt, now, uw), new Promise((_, rj) => setTimeout(() => rj(new Error("ticker timeout " + CAP / 1000 + "s")), CAP))])); } catch (e) { errors[t] = e.message; } } }));
+  rows.sort((a, b) => TICKERS.indexOf(a.symbol) - TICKERS.indexOf(b.symbol));
   const idx = { at: new Date().toISOString(), session: nyParts(now), spy, tickers: rows, errors, sources: keyless.sources ? keyless.sources() : null };
   fs.writeFileSync(path.join(OUT, "feed", "index.json"), JSON.stringify(idx));
   console.log(`${idx.at} ${rows.length}/${TICKERS.length} ok, ${Object.keys(errors).length} errors`, Object.entries(errors).slice(0, 5));

@@ -1,20 +1,22 @@
 name: mm-engine
-# Market-data engine for MM-Terminal (US stocks). Two loop jobs cover the US session in both EST and EDT;
-# off-hours runs take one snapshot (pre-market GEX / after-close book). Output: branch `feed`.
+# Market-data engine for MM-Terminal (US stocks). Runs continuously on weekdays: each run (~5.5 h) re-dispatches itself.
+# Cron entries are only a safety net (GitHub often starts them hours late). Output: branch `feed`.
 on:
+  push:
+    branches: [main]
+    paths: ["engine/**", ".github/workflows/engine.yml"]
   schedule:
-    - cron: "15 13 * * 1-5"   # loop A: pre-market -> early afternoon ET
-    - cron: "50 18 * * 1-5"   # loop B: afternoon -> close (queues behind A)
-    - cron: "30 22 * * 1-5"   # after-close snapshot
+    - cron: "5 11 * * 1"      # Monday start of the chain
+    - cron: "17 */3 * * 1-5"  # safety net if the chain ever breaks
   workflow_dispatch:
     inputs:
       once: { description: "Run a single cycle", default: "0" }
 concurrency: { group: mm-engine, cancel-in-progress: false }
-permissions: { contents: write }
+permissions: { contents: write, actions: write }
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 355
+    timeout-minutes: 350
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
