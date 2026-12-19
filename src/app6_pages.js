@@ -3,7 +3,7 @@ S.x = { cycles: null, gridml: null, market: null, det: {}, at: {}, busy: {}, pic
 async function xload(name, file, maxAge = 60e3) {
   if (!FEEDCFG.base || S.x.busy[name] || Date.now() - (S.x.at[name] || 0) < maxAge) return; S.x.busy[name] = true;
   try { const r = await fetch(`${FEEDCFG.base.replace(/\/$/, '')}/${file}?t=${Math.floor(Date.now() / 30000)}`); S.x[name] = r.ok ? await r.json() : { error: 'HTTP ' + r.status }; }
-  catch (e) { S.x[name] = { error: e.message }; } finally { S.x.at[name] = Date.now(); S.x.busy[name] = false; if (['cycles', 'gridml', 'regime', 'learn'].includes(ACTIVE)) renderActive(); }
+  catch (e) { S.x[name] = { error: e.message }; } finally { S.x.at[name] = Date.now(); S.x.busy[name] = false; if (['cycles', 'gridml', 'gridml2', 'regime', 'learn'].includes(ACTIVE)) renderActive(); }
 }
 async function xdet(t) { if (!t || S.x.det[t]?.at > Date.now() - 60e3) return; S.x.det[t] = { at: Date.now(), loading: true };
   try { const r = await fetch(`${FEEDCFG.base.replace(/\/$/, '')}/${t}.cycles.json?t=${Math.floor(Date.now() / 30000)}`); S.x.det[t] = { at: Date.now(), d: r.ok ? await r.json() : null }; } catch { S.x.det[t] = { at: Date.now(), d: null }; }
@@ -72,14 +72,14 @@ function R_cycles() {
 }
 
 /* ---------- 2. GRID-PROFIT ML ---------- */
-function R_gridml() {
-  xload('gridml', 'gridml.json'); xload('market', 'market.json', 120e3); const G = S.x.gridml;
-  if (!G) return panel('Grid-Profit ML', '<div class="note">Loading…</div>'); const M = G.model || {};
-  if (M.error) return panel('Grid-Profit ML', `<div class="note">Model not trained yet: ${esc(M.error)}</div>`);
+function gridmlView(cfg) {
+  xload(cfg.key, cfg.file); xload('market', 'market.json', 120e3); const G = S.x[cfg.key];
+  if (!G) return panel(cfg.title, '<div class="note">Loading…</div>'); const M = G.model || {};
+  if (M.error) return panel(cfg.title, `<div class="note">Model not trained yet: ${esc(M.error)}</div>`);
   const q = M.quint || []; const best = q[4], worst = q[0];
   const mono = q.length === 5 && q[4].bps > q[0].bps && q[3].bps >= q[1].bps; const weak = !(M.auc >= 0.58 && mono);
   const warn = weak ? `<div style="margin:0 0 10px;padding:10px 12px;border:1px solid ${XC.amb}88;border-left:4px solid ${XC.amb};border-radius:8px;background:${XC.amb}12"><b style="color:${XC.amb}">Model not reliable yet.</b> On unseen days its scores did not separate good grids from bad ones (AUC ${fmt(M.auc, 3)}${mono ? '' : ', and higher scores did not earn more'}). Live scores below are greyed out — don't use them for decisions. It retrains every session on fresh data; the page will turn green on its own if it starts to work.</div>` : '';
-  const hdr = phead('◎', 'Grid-Profit ML', 'Should a grid start now? Learned from thousands of simulated grids', regChip()) + `<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:8px"><span class="mu" style="font-size:12px">Trained on <b style="color:var(--tx)">${(M.n || 0).toLocaleString()}</b> simulated grids across all tickers · tested on ${(M.nTest || 0).toLocaleString()} unseen grids since ${esc(M.testFrom || '')} · updated ${ago(Date.parse(G.at))}</span></div>
+  const hdr = phead(cfg.icon, cfg.title, cfg.sub, regChip()) + `<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:8px"><span class="mu" style="font-size:12px">Trained on <b style="color:var(--tx)">${(M.n || 0).toLocaleString()}</b> simulated grids across all tickers · tested on ${(M.nTest || 0).toLocaleString()} unseen grids since ${esc(M.testFrom || '')} · updated ${ago(Date.parse(G.at))}</span></div>
     ${grid4(kbox('MODEL AUC', fmt(M.auc, 3), M.auc >= 0.65 ? XC.bull : M.auc >= 0.58 ? XC.amb : XC.bear, M.auc >= 0.65 ? 'strong' : M.auc >= 0.58 ? 'useful' : 'weak — not reliable yet')
       + kbox('GRIDS PROFITABLE (BASE)', Math.round((M.base || 0) * 100) + '%', 'var(--tx)', `avg ${sgn(M.avgBps, 1)} bp per 2h grid`)
       + kbox('TOP 20% OF MODEL PICKS', best ? sgn(best.bps, 1) + ' bp' : '—', best && best.bps > 0 ? XC.bull : XC.bear, best ? `won ${Math.round(best.win * 100)}% · median ${sgn(best.medBps, 1)} bp` : '')
@@ -90,11 +90,17 @@ function R_gridml() {
   const qt = qchart + `<div style="margin-top:10px"><div class="mu" style="font-size:11px;letter-spacing:.07em;margin-bottom:4px">WHAT THE MODEL'S SCORE MEANT ON UNSEEN DAYS</div>${tbl(['Model said P(profit)', 'Grids that made money', 'Average P&L (bp of price)', 'Median P&L'], q.map((x, i) => `<tr><td>${['Lowest 20%', 'Low', 'Middle', 'High', 'Highest 20%'][i]} · ~${Math.round(x.p * 100)}%</td><td>${pctBar(x.win, x.win >= 0.5 ? XC.bull : XC.bear, 80)} ${Math.round(x.win * 100)}%</td><td class="${x.bps >= 0 ? 'up' : 'dn'}">${sgn(x.bps, 1)}</td><td class="${x.medBps >= 0 ? 'up' : 'dn'}">${sgn(x.medBps, 1)}</td></tr>`))}</div>
     <div class="note" style="font-size:12px">Setup simulated: ${esc(M.setup || '')}. Main inputs: ${(M.importance || []).slice(0, 6).map(x => esc(x[0])).join(', ')}.</div>`;
   const now = G.live || []; const inW = now.some(x => x.inWindow);
-  const rows = now.map(x => `<tr${x.p >= (q[4]?.p || 1) ? ' class="hl"' : ''}><td><b>${x.t}</b></td><td>${pctBar(x.p, x.p >= 0.6 ? XC.bull : x.p >= 0.45 ? XC.amb : XC.bear, 80)} <b>${Math.round(x.p * 100)}%</b></td><td class="${x.expBps >= 0 ? 'up' : 'dn'}">${sgn(x.expBps, 1)} bp</td><td>${fmt(x.step, 2)}%</td><td>${x.cycleStep != null ? fmt(x.cycleStep, 2) + '%' : '—'}</td><td>${x.stage ? pill(x.stage, stageCol(x.stage)) : ''}</td><td>${fmt(x.er12, 2)}</td><td>${xmins(x.mins)}</td></tr>`);
+  const rows = now.map(x => `<tr${x.p >= (q[4]?.p || 1) ? ' class="hl"' : ''}><td><b>${x.t}</b></td><td>${pctBar(x.p, x.p >= 0.6 ? XC.bull : x.p >= 0.45 ? XC.amb : XC.bear, 80)} <b>${Math.round(x.p * 100)}%</b></td><td class="${x.expBps >= 0 ? 'up' : 'dn'}">${sgn(x.expBps, 1)} bp</td><td>${fmt(x.step, 2)}%${cfg.v2 ? ' × ' + x.levels : ''}</td><td>${cfg.v2 ? (x.pV1 != null ? Math.round(x.pV1 * 100) + '%' : '—') : x.cycleStep != null ? fmt(x.cycleStep, 2) + '%' : '—'}</td><td>${x.stage ? pill(x.stage, stageCol(x.stage)) : ''}</td><td>${fmt(x.er12, 2)}</td><td>${xmins(x.mins)}</td></tr>`);
   const tb = panel(`Right now — should a grid start? (${now.length} tickers)`, `<div style="${weak ? 'opacity:.45;filter:grayscale(1)' : ''}"><div class="note" style="font-size:12px">${inW ? 'Live scores for a grid started now, over the next 2 hours.' : 'Outside the 10:00–13:30 ET window the model was trained on — scores are indicative only (shown for the latest bar).'} Expected P&L comes from how grids with a similar score did on unseen days. "Efficiency" near 0 = choppy (good for grids), near 1 = trending.</div>`
-    + tbl(['Ticker', 'P(profit next 2h)', 'Expected P&L', 'Model step', 'Cycle step', 'Swing stage', 'Efficiency 1h', 'As of (ET)'], rows) + '</div>');
-  return panel('Grid-Profit ML — trained on what matters: did the grid make money?', hdr + warn + qt) + tb;
+    + tbl(['Ticker', 'P(profit next 2h)', 'Expected P&L', cfg.v2 ? 'Swing step × levels' : 'Model step', cfg.v2 ? 'Original model P' : 'Cycle step', 'Swing stage', 'Efficiency 1h', 'As of (ET)'], rows) + '</div>');
+  return panel(cfg.panelTitle, hdr + warn + (cfg.extra ? cfg.extra(G) : '') + qt) + tb;
 }
+function R_gridml() { return gridmlView({ key: 'gridml', file: 'gridml.json', icon: '◎', title: 'Grid-Profit ML', sub: 'Should a grid start now? Learned from thousands of simulated grids', panelTitle: 'Grid-Profit ML — trained on what matters: did the grid make money?' }); }
+function R_gridml2() { return gridmlView({ key: 'gridml2', file: 'gridml2.json', icon: '⇅', title: 'Grid ML · Swing Step', sub: "Same question, but every grid's step and levels come from that ticker's own swing cycles", panelTitle: 'Grid ML · Swing Step — grids sized from each ticker\'s pop-up / push-down legs', v2: true,
+  extra: G => { const a = G.model, b = G.v1; if (!a || !b) return ''; const row = (l, va, vb, f, better) => { const w = better(va, vb); return `<tr><td>${l}</td><td style="color:${w === 0 ? XC.bull : 'var(--tx)'};font-weight:${w === 0 ? 700 : 400}">${f(va)}</td><td style="color:${w === 1 ? XC.bull : 'var(--tx)'};font-weight:${w === 1 ? 700 : 400}">${f(vb)}</td></tr>`; };
+    const hi = (x, y) => x > y ? 0 : y > x ? 1 : -1, sp = m => m.quint?.length === 5 ? m.quint[4].bps - m.quint[0].bps : null;
+    return `<div style="margin:0 0 10px;background:#0d1219;border:1px solid var(--ln);border-radius:10px;padding:10px 14px"><div class="mu" style="font-size:11px;letter-spacing:.07em;margin-bottom:6px">SWING STEP vs ORIGINAL FIXED STEP — SAME UNSEEN DAYS</div>${tbl(['', 'Swing step (this page)', 'Fixed step (Grid-Profit ML page)'],
+      [row('Model AUC', a.auc, b.auc, v => fmt(v, 3), hi), row('Grids profitable', a.base, b.base, v => Math.round(v * 100) + '%', hi), row('Average grid P&L', a.avgBps, b.avgBps, v => (v >= 0 ? '+' : '') + fmt(v, 1) + ' bp', hi), row('Top 20% minus bottom 20%', sp(a), sp(b), v => v == null ? '—' : (v >= 0 ? '+' : '') + fmt(v, 1) + ' bp', hi)])}<div class="mu" style="font-size:11px">Green = better. Avg fills per 2h grid with swing step: ${fmt(a.avgFills, 1)}.</div></div>`; } }); }
 
 /* ---------- 3. MARKET REGIME & BREADTH ---------- */
 function R_regime() {

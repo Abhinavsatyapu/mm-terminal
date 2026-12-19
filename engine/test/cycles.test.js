@@ -15,3 +15,5 @@ console.log('grid-ML OK', Date.now() - t0, 'ms', JSON.stringify({ n: m.info.n, a
 const outs = new Map(T.map(t => { const b = B5.get(t).filter(x => x.day === today); return [t, { symbol: t, spot: b[b.length - 1].close, gex: { norm: 0.2 }, flow: { open: b[0].open, pdc: b[0].open * 0.99, vwap: b[0].open, sigRatio: 0.1, hod: Math.max(...b.map(x => x.high)), lod: Math.min(...b.map(x => x.low)), stack: 1.1, rows: b.map(x => [x.mins, x.close, x.volume]) } }]; }));
 const r = C.regime(outs, { vix: null, sect: [] }, { trading: true }); assert(r.label && r.breadth.up != null && r.line.length > 5, 'regime ' + JSON.stringify(r).slice(0, 300));
 console.log('regime OK', r.label, JSON.stringify(r.breadth));
+const m2 = C.trainGrid2(B5, null, today); assert(m2.info && m2.info.n > 2000, 'gridml2 ' + JSON.stringify(m2.info || m2.error));
+console.log('grid-ML v2 OK', JSON.stringify({ n: m2.info.n, auc: m2.info.auc, avgBps: m2.info.avgBps, fills: m2.info.avgFills, q: m2.info.quint.map(x => x.bps) }), 'vs v1 avg', m.info.avgBps);

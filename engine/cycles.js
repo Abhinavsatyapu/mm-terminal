@@ -131,6 +131,36 @@ function trainGrid(B5, vixB5, today) {
     importance: GF.map((f, j) => [f, r4(model.importance[j])]).sort((a, b) => b[1] - a[1]).slice(0, 8), setup: `symmetric grid, ${NLV} levels/side, step = 12% of the 10-day average daily range, round-trip = 1 step, ${H * 5} min horizon, ${(COST * 1e4 * 2).toFixed(1)}bp per round-trip costs, starts every 30 min 10:00–13:30 ET` } };
 }
 
+/* ---------------- grid-profit ML v2: step & levels sized from each ticker's own swings (leak-free) ---------------- */
+const GF2 = [...GF, "stepRel", "swingsPrior", "oscPrior"];
+function swingCtx(prior, theta) { const P20 = prior.slice(-20); const sets = P20.map(([d, b]) => [d, legsOf(b, zigzag(b, theta)), b]); const P = profileOf(sets);
+  const med = P.all.p50 || theta, step = Math.max(0.0005, med * 0.45), levels = Math.min(8, Math.max(2, Math.ceil((P.all.p90 || med * 2) / step)));
+  const per = sets.map(([, L, b]) => { const rng = dayRange(b); return [L.length, rng > 0 ? L.reduce((s2, l) => s2 + l.amp, 0) / rng : 0]; });
+  return { step, levels, swingsPrior: Q.mean(per.map(x => x[0])), oscPrior: Q.mean(per.map(x => x[1])) }; }
+function simGridN(bars, k, s, nlv) { const P0 = bars[k].close; let lv = 0, qn = 0, cash = 0, fills = 0; const L = j => P0 * (1 + j * s);
+  const walk = px => { while (lv < nlv && px >= L(lv + 1)) { lv++; qn--; cash += L(lv) * (1 - COST); fills++; } while (lv > -nlv && px <= L(lv - 1)) { lv--; qn++; cash -= L(lv) * (1 + COST); fills++; } };
+  const end = Math.min(bars.length - 1, k + H); for (let i = k + 1; i <= end; i++) { const b = bars[i]; if (b.close >= b.open) { walk(b.low); walk(b.high); } else { walk(b.high); walk(b.low); } walk(b.close); }
+  return { bps: (cash + qn * bars[end].close) / P0 * 1e4, fills, inv: qn }; }
+function trainGrid2(B5, vixB5, today) {
+  const sessByT = new Map(); for (const [t, b] of B5) if (b && b.length) sessByT.set(t, sessions(b));
+  const spyS = new Map(sessByT.get("SPY") || []); const br = breadthMaps(sessByT), vx = vixMaps(vixB5);
+  const X = [], Y = [], R = [], D = [], F = [];
+  for (const [t, S2] of sessByT) { const days = S2.filter(([d]) => d < today);
+    for (let di = 15; di < days.length; di++) { const [d, bars] = days[di]; if (bars.length < 70) continue; const prior = days.slice(Math.max(0, di - 20), di); const theta = thetaFor(prior);
+      const ctx = { ...dayCtx(prior, bars, theta), spy: spyMapFor(spyS.get(d)), breadth: br.get(d), vix: vx.get(d) }; const sw = swingCtx(prior, theta);
+      for (const m of STARTS) { const k = bars.findIndex(b => b.mins === m); if (k < 6 || k + H >= bars.length) continue;
+        const f = featsAt(bars, k, ctx).concat([sw.step / ctx.avgRange, sw.swingsPrior, sw.oscPrior]); const g = simGridN(bars, k, sw.step, sw.levels); X.push(f); Y.push(g.bps > 0 ? 1 : 0); R.push(g.bps); D.push(d); F.push(g.fills); } } }
+  if (X.length < 3000) return { error: "not enough intraday history (" + X.length + " grid samples)" };
+  const days = [...new Set(D)].sort(), cutDay = days[Math.floor(days.length * 0.75)]; const tr = [], te = []; D.forEach((d, i) => (d < cutDay ? tr : te).push(i));
+  const opt = { loss: "logistic", nTrees: 90, depth: 3, lr: 0.05, minLeaf: 150, subsample: 0.7, nBins: 16, seed: 6 };
+  const m1 = Q.gbmFit(tr.map(i => X[i]), tr.map(i => Y[i]), opt); const p = te.map(i => m1.predict(X[i])), y = te.map(i => Y[i]), r = te.map(i => R[i]);
+  const ix = p.map((v, i) => i).sort((a, b) => p[a] - p[b]); const n = ix.length, qn = Math.floor(n / 5);
+  const quint = [0, 1, 2, 3, 4].map(k => { const g = ix.slice(k * qn, k === 4 ? n : (k + 1) * qn); return { p: r4(Q.mean(g.map(i => p[i]))), win: r4(Q.mean(g.map(i => y[i]))), bps: r4(Q.mean(g.map(i => r[i]))), medBps: r4(q(g.map(i => r[i]), 0.5)) }; });
+  const model = Q.gbmFit(X, Y, opt);
+  return { model, quint, info: { n: X.length, nTest: te.length, testFrom: cutDay, auc: r4(Q.auc(p, y)), base: r4(Q.mean(y)), avgBps: r4(Q.mean(R)), testAvgBps: r4(Q.mean(r)), avgFills: r4(Q.mean(F)), quint,
+    importance: GF2.map((f, j) => [f, r4(model.importance[j])]).sort((a, b) => b[1] - a[1]).slice(0, 8), setup: `symmetric grid, step = 45% of the ticker's median swing leg over the prior 20 days, levels/side cover its 90th-percentile leg (2–8), round-trip = 1 step, ${H * 5} min horizon, ${(COST * 1e4 * 2).toFixed(1)}bp per round-trip costs, starts every 30 min 10:00–13:30 ET` } };
+}
+
 /* ---------------- market regime & breadth ---------------- */
 const SECTORS = ["XLK", "XLF", "XLE", "XLV", "XLY", "XLP", "XLI", "XLU", "XLB", "XLRE", "XLC", "SMH"];
 const MKT = { at: 0, sect: null, vix: null, vix3m: null, vixD: null };
@@ -175,7 +205,7 @@ function regime(outs, mk, np) {
 }
 
 /* ---------------- orchestration ---------------- */
-const GRID = { day: null, m: null };
+const GRID = { day: null, m: null }, GRID2 = { day: null, m: null };
 async function run({ B5, outs, tickers, yahoo, np, OUT }) {
   const today = np.day; const feed = path.join(OUT, "feed");
   // 1) cycles
@@ -197,9 +227,20 @@ async function run({ B5, outs, tickers, yahoo, np, OUT }) {
       live.push({ t, p: r4(p), expBps: qn.bps, winHist: qn.win, step: r4(ctx.step * 100), px: r4(bars[k].close), mins: bars[k].mins, inWindow: bars[k].mins >= 600 && bars[k].mins <= 810,
         er12: r4(f[3]), rvRatio: r4(f[5]), posRange: r4(f[8]), swings: f[6], cycleStep: ci?.grid.step ?? null, cycleScore: ci?.score ?? null, stage: ci?.live?.stage || null }); } }
   fs.writeFileSync(path.join(feed, "gridml.json"), JSON.stringify({ at: new Date().toISOString(), model: GRID.m?.info || { error: GRID.m?.error || "not trained" }, live: live.sort((a, b) => b.p - a.p) }));
+  if (GRID2.day !== today) { GRID2.day = today; try { const t0 = Date.now(); GRID2.m = trainGrid2(B5, mk.vix, today); console.log(`grid-ML v2 (swing step) trained ${Date.now() - t0}ms`, GRID2.m.info ? `AUC ${GRID2.m.info.auc}` : GRID2.m.error); } catch (e) { GRID2.m = { error: e.message }; } }
+  const live2 = [];
+  if (GRID2.m?.model) { const sessByT = new Map(); for (const [t, b] of B5) if (b) sessByT.set(t, sessions(b));
+    const spyT = (sessByT.get("SPY") || []).find(([d]) => d === today); const br = breadthMaps(new Map([...sessByT].map(([t, S2]) => [t, S2.filter(([d]) => d === today)]))).get(today); const vx = vixMaps(mk.vix).get(today);
+    for (const t of tickers) { const S2 = sessByT.get(t); if (!S2) continue; const prior = S2.filter(([d]) => d < today), cur = S2.find(([d]) => d === today); if (!cur || cur[1].length < 7 || prior.length < 15) continue;
+      const bars = cur[1], theta = thetaFor(prior), ctx = { ...dayCtx(prior.slice(-20), bars, theta), spy: spyMapFor(spyT?.[1]), breadth: br, vix: vx }; const sw = swingCtx(prior, theta); const k = bars.length - 1;
+      const f = featsAt(bars, k, ctx).concat([sw.step / ctx.avgRange, sw.swingsPrior, sw.oscPrior]); const p = GRID2.m.model.predict(f);
+      const qn = GRID2.m.quint.reduce((best, x) => Math.abs(x.p - p) < Math.abs(best.p - p) ? x : best, GRID2.m.quint[0]); const ci = items.find(i => i.t === t); const v1 = live.find(x => x.t === t);
+      live2.push({ t, p: r4(p), expBps: qn.bps, winHist: qn.win, step: r4(sw.step * 100), levels: sw.levels, px: r4(bars[k].close), mins: bars[k].mins, inWindow: bars[k].mins >= 600 && bars[k].mins <= 810,
+        er12: r4(f[3]), swingsPrior: r4(sw.swingsPrior), stage: ci?.live?.stage || null, pV1: v1 ? v1.p : null, stepV1: v1 ? v1.step : null }); } }
+  fs.writeFileSync(path.join(feed, "gridml2.json"), JSON.stringify({ at: new Date().toISOString(), model: GRID2.m?.info || { error: GRID2.m?.error || "not trained" }, v1: GRID.m?.info ? { auc: GRID.m.info.auc, base: GRID.m.info.base, avgBps: GRID.m.info.avgBps, quint: GRID.m.info.quint } : null, live: live2.sort((a, b) => b.p - a.p) }));
   fs.writeFileSync(path.join(feed, "cycles.json"), JSON.stringify({ at: new Date().toISOString(), method: "volatility-scaled zigzag on 60 days of 5-min bars: a leg ends when price reverses by θ = 25% of the ticker's median daily range; legs never span overnight",
     pooled: { atP80: pv("atP80"), atP50: pv("atP50"), retrHalf: rhn ? { n: rhn, hit: r4(rh.reduce((s, x) => s + x.hit * x.n, 0) / rhn) } : null },
     items: items.map(i => ({ t: i.t, theta: i.theta, swingsDay: i.swingsDay, osc: i.osc, score: i.score, up: i.profile.up, dn: i.profile.dn, durMin: i.profile.durMin, retr: i.profile.retr, grid: i.grid, live: i.live, val: i.val })) }));
   return { reg, gridInfo: GRID.m?.info };
 }
-module.exports = { run, zigzag, legsOf, analyseTicker, simGrid, trainGrid, regime, sessions };
+module.exports = { trainGrid2, swingCtx, run, zigzag, legsOf, analyseTicker, simGrid, trainGrid, regime, sessions };
