@@ -8,7 +8,8 @@ const keyless = require("./vendor/keyless");
 const M = require("./vendor/terrain-math");
 const { nyParts } = require("./vendor/simbroker");
 const outlook = require("./outlook");
-const OUTS = new Map();
+const cycles = require("./cycles");
+const OUTS = new Map(), B5 = new Map();
 
 const OUT = process.env.OUT_DIR || path.join(__dirname, "..", "out");
 const HIST = process.env.HIST_DIR || path.join(__dirname, "..", "history");
@@ -113,7 +114,7 @@ async function one(t, ctxSpy, now, uw) {
   const cflow = base ? M.flowOf(base, rows, S) : null;
   let fl = null, gai = null, bars5c = null, err = null;
   try {
-    const [b5, b1] = await Promise.all([yahoo(t, "60d", "5m"), yahoo(t, "1d", "1m")]);
+    const [b5, b1] = await Promise.all([yahoo(t, "60d", "5m"), yahoo(t, "1d", "1m")]); B5.set(t, b5);
     const st = slotStats(b5, today); const tb = b1.filter(b => b.day === today); const tp = tape(tb, st.pdc);
     const done = tp.filter(b => b.mins < np.mins); const f5 = fives(done).filter(x => x.n >= 5 || x.mins + 5 <= np.mins); const l5 = f5[f5.length - 1];
     const sl = l5 && st.slots.get(l5.mins); const rvol = sl && sl.mean > 0 ? l5.volume / sl.mean : null, z = sl && sl.sd > 0 ? (l5.volume - sl.mean) / sl.sd : null;
@@ -199,7 +200,8 @@ async function cycle() {
     try { rows.push(await Promise.race([one(t, spyAt, now, uw), new Promise((_, rj) => setTimeout(() => rj(new Error("ticker timeout " + CAP / 1000 + "s")), CAP))])); } catch (e) { errors[t] = e.message; } } }));
   rows.sort((a, b) => TICKERS.indexOf(a.symbol) - TICKERS.indexOf(b.symbol));
   const idx = { at: new Date().toISOString(), session: nyParts(now), spy, tickers: rows, errors, sources: keyless.sources ? keyless.sources() : null };
-  try { const t1 = Date.now(); const o = await outlook.run({ outs: OUTS, tickers: TICKERS, yahoo, np: nyParts(now), OUT, HIST }); idx.outlookFroze = o.froze; console.log(`outlook ${Date.now() - t1}ms${o.froze ? " — FROZEN 15:45 snapshot" : ""}`); } catch (e) { console.error("outlook failed", e.message); }
+  let mkt = null; try { const t2 = Date.now(); const c = await cycles.run({ B5, outs: OUTS, tickers: TICKERS, yahoo, np: nyParts(now), OUT }); mkt = c.reg; console.log(`cycles/grid-ML/regime ${Date.now() - t2}ms`); } catch (e) { console.error("cycles failed", e.message); }
+  try { const t1 = Date.now(); const o = await outlook.run({ outs: OUTS, tickers: TICKERS, yahoo, np: nyParts(now), OUT, HIST, mkt }); idx.outlookFroze = o.froze; console.log(`outlook ${Date.now() - t1}ms${o.froze ? " — FROZEN 15:45 snapshot" : ""}`); } catch (e) { console.error("outlook failed", e.message); }
   fs.writeFileSync(path.join(OUT, "feed", "index.json"), JSON.stringify(idx));
   console.log(`${idx.at} ${rows.length}/${TICKERS.length} ok, ${Object.keys(errors).length} errors`, Object.entries(errors).slice(0, 5));
   return idx;

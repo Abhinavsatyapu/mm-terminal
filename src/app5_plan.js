@@ -413,7 +413,7 @@ async function loadOutlook(force = false) {
   const b = FEEDCFG.base.replace(/\/$/, ''), tq = `t=${Math.floor(Date.now() / 30000)}`;
   const get = async f => { try { const r = await fetch(`${b}/${f}?${tq}`); if (!r.ok) return null; const j = await r.json(); return j && !j.error ? j : null; } catch { return null; } };
   try { const [l, f, s] = await Promise.all([get('outlook.json'), get('outlook-final.json'), get('outlook-stats.json')]); S.ol.live = l; S.ol.final = f; S.ol.stats = s; S.ol.err = !l && !f ? 'No outlook published yet — the engine builds it from 11:00 ET on trading days and freezes it at 15:45 ET.' : null; S.ol.at = Date.now(); }
-  finally { S.ol.busy = false; if (ACTIVE === 'outlook') renderActive(); }
+  finally { S.ol.busy = false; if (ACTIVE === 'outlook' || ACTIVE === 'learn') renderActive(); }
 }
 const OLC = { bull: '#1fc27a', bear: '#ff5c6c', neu: '#8b95a5', amb: '#f0a500' };
 const olTone = s => s >= 20 ? 'bull' : s <= -20 ? 'bear' : 'neu';

@@ -1,7 +1,7 @@
 import re
 sh=open('src/shell.html').read()
 core=open('src/core.js').read()
-app='\n'.join(open('src/'+f).read() for f in ['app1_data.js','app2_engines.js','app3_trade.js','app5_plan.js','app4_ui.js'])
+app='\n'.join(open('src/'+f).read() for f in ['app1_data.js','app2_engines.js','app3_trade.js','app5_plan.js','app6_pages.js','app4_ui.js'])
 sh=sh.replace('<script>/*CORE*/</script>','<script>\n'+core+'\n</script>').replace('<script>/*APP*/</script>','<script>\n'+app+'\n</script>')
 import hashlib
 bid=hashlib.sha1(sh.encode()).hexdigest()[:10]
