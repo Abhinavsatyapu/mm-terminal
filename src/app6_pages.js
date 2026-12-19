@@ -77,8 +77,10 @@ function R_gridml() {
   if (!G) return panel('Grid-Profit ML', '<div class="note">Loading…</div>'); const M = G.model || {};
   if (M.error) return panel('Grid-Profit ML', `<div class="note">Model not trained yet: ${esc(M.error)}</div>`);
   const q = M.quint || []; const best = q[4], worst = q[0];
+  const mono = q.length === 5 && q[4].bps > q[0].bps && q[3].bps >= q[1].bps; const weak = !(M.auc >= 0.58 && mono);
+  const warn = weak ? `<div style="margin:0 0 10px;padding:10px 12px;border:1px solid ${XC.amb}88;border-left:4px solid ${XC.amb};border-radius:8px;background:${XC.amb}12"><b style="color:${XC.amb}">Model not reliable yet.</b> On unseen days its scores did not separate good grids from bad ones (AUC ${fmt(M.auc, 3)}${mono ? '' : ', and higher scores did not earn more'}). Live scores below are greyed out — don't use them for decisions. It retrains every session on fresh data; the page will turn green on its own if it starts to work.</div>` : '';
   const hdr = phead('◎', 'Grid-Profit ML', 'Should a grid start now? Learned from thousands of simulated grids', regChip()) + `<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:8px"><span class="mu" style="font-size:12px">Trained on <b style="color:var(--tx)">${(M.n || 0).toLocaleString()}</b> simulated grids across all tickers · tested on ${(M.nTest || 0).toLocaleString()} unseen grids since ${esc(M.testFrom || '')} · updated ${ago(Date.parse(G.at))}</span></div>
-    ${grid4(kbox('MODEL AUC', fmt(M.auc, 3), M.auc >= 0.65 ? XC.bull : M.auc >= 0.58 ? XC.amb : 'var(--mu)', M.auc >= 0.65 ? 'strong' : M.auc >= 0.58 ? 'useful' : 'weak')
+    ${grid4(kbox('MODEL AUC', fmt(M.auc, 3), M.auc >= 0.65 ? XC.bull : M.auc >= 0.58 ? XC.amb : XC.bear, M.auc >= 0.65 ? 'strong' : M.auc >= 0.58 ? 'useful' : 'weak — not reliable yet')
       + kbox('GRIDS PROFITABLE (BASE)', Math.round((M.base || 0) * 100) + '%', 'var(--tx)', `avg ${sgn(M.avgBps, 1)} bp per 2h grid`)
       + kbox('TOP 20% OF MODEL PICKS', best ? sgn(best.bps, 1) + ' bp' : '—', best && best.bps > 0 ? XC.bull : XC.bear, best ? `won ${Math.round(best.win * 100)}% · median ${sgn(best.medBps, 1)} bp` : '')
       + kbox('BOTTOM 20%', worst ? sgn(worst.bps, 1) + ' bp' : '—', worst && worst.bps > 0 ? XC.bull : XC.bear, worst ? `won ${Math.round(worst.win * 100)}% — avoid these` : ''), 190)}`;
@@ -89,9 +91,9 @@ function R_gridml() {
     <div class="note" style="font-size:12px">Setup simulated: ${esc(M.setup || '')}. Main inputs: ${(M.importance || []).slice(0, 6).map(x => esc(x[0])).join(', ')}.</div>`;
   const now = G.live || []; const inW = now.some(x => x.inWindow);
   const rows = now.map(x => `<tr${x.p >= (q[4]?.p || 1) ? ' class="hl"' : ''}><td><b>${x.t}</b></td><td>${pctBar(x.p, x.p >= 0.6 ? XC.bull : x.p >= 0.45 ? XC.amb : XC.bear, 80)} <b>${Math.round(x.p * 100)}%</b></td><td class="${x.expBps >= 0 ? 'up' : 'dn'}">${sgn(x.expBps, 1)} bp</td><td>${fmt(x.step, 2)}%</td><td>${x.cycleStep != null ? fmt(x.cycleStep, 2) + '%' : '—'}</td><td>${x.stage ? pill(x.stage, stageCol(x.stage)) : ''}</td><td>${fmt(x.er12, 2)}</td><td>${xmins(x.mins)}</td></tr>`);
-  const tb = panel(`Right now — should a grid start? (${now.length} tickers)`, `<div class="note" style="font-size:12px">${inW ? 'Live scores for a grid started now, over the next 2 hours.' : 'Outside the 10:00–13:30 ET window the model was trained on — scores are indicative only (shown for the latest bar).'} Expected P&L comes from how grids with a similar score did on unseen days. "Efficiency" near 0 = choppy (good for grids), near 1 = trending.</div>`
-    + tbl(['Ticker', 'P(profit next 2h)', 'Expected P&L', 'Model step', 'Cycle step', 'Swing stage', 'Efficiency 1h', 'As of (ET)'], rows));
-  return panel('Grid-Profit ML — trained on what matters: did the grid make money?', hdr + qt) + tb;
+  const tb = panel(`Right now — should a grid start? (${now.length} tickers)`, `<div style="${weak ? 'opacity:.45;filter:grayscale(1)' : ''}"><div class="note" style="font-size:12px">${inW ? 'Live scores for a grid started now, over the next 2 hours.' : 'Outside the 10:00–13:30 ET window the model was trained on — scores are indicative only (shown for the latest bar).'} Expected P&L comes from how grids with a similar score did on unseen days. "Efficiency" near 0 = choppy (good for grids), near 1 = trending.</div>`
+    + tbl(['Ticker', 'P(profit next 2h)', 'Expected P&L', 'Model step', 'Cycle step', 'Swing stage', 'Efficiency 1h', 'As of (ET)'], rows) + '</div>');
+  return panel('Grid-Profit ML — trained on what matters: did the grid make money?', hdr + warn + qt) + tb;
 }
 
 /* ---------- 3. MARKET REGIME & BREADTH ---------- */
