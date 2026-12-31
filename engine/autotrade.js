@@ -113,4 +113,4 @@ async function run({ outs, b5 = new Map(), tickers, np, OUT, HIST, mkt, now = Da
   fs.writeFileSync(path.join(feed, "autotrade.json"), JSON.stringify({ at: st.at, since: st.since, paper: true, rules: R, names: NAMES, weights: W, session: np, open: st.open, closed: st.closed.slice(-400).reverse(), books: BOOKS, stats: Object.fromEntries(Object.keys(BOOKS).map(k => [k, stats(st.closed.filter(c => c.book === k))])), table: table.sort((a, b) => Math.abs(b.score || 0) - Math.abs(a.score || 0)) }));
   return { opened: opened.length, closed: closed.length, open: st.open.length };
 }
-module.exports = { run, score, levels, walk, close, stats, RULES, W, _reset: () => { ST = null; } };
+module.exports = { run, score, levels, walk, close, stats, inputs, priorOutlook, pool, book, candles, RULES, W, _reset: () => { ST = null; } };
