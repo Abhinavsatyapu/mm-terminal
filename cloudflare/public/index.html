@@ -2172,7 +2172,7 @@ function atOpenCard(p, D) { const live = S.at.mid[p.t], px = live || p.last || p
     <div style="font:13px var(--mono);margin-top:4px">Now ${fmt(px, 2)} <span class="mu">· opened ${atT(p.at)}</span></div>${atRuler(p, px)}<div style="margin-top:8px;display:flex;flex-wrap:wrap;gap:4px 10px">${p.book === 'AD' && p.ad ? atPhase(p.ad) : ''}${why}</div></div>`; }
 function atCurve(c) { if (!c || c.length < 2) return '<div class="note">The result curve appears after two trading days.</div>'; const W = 900, H = 170, v = [0, ...c.map(x => x[2])], lo = Math.min(...v), hi = Math.max(...v), X = i => (i / (v.length - 1) * (W - 70) + 50).toFixed(1), Y = y => ((1 - (y - lo) / (hi - lo || 1)) * (H - 30) + 10).toFixed(1); const col = v[v.length - 1] >= 0 ? XC.bull : XC.bear;
   return `<svg viewBox="0 0 ${W} ${H}" width="100%" style="display:block"><line x1="50" x2="${W - 20}" y1="${Y(0)}" y2="${Y(0)}" stroke="#3a4454" stroke-dasharray="4 4"/><text x="0" y="${+Y(hi) + 4}" fill="#8b95a5" font-size="12">${hi.toFixed(1)}R</text><text x="0" y="${+Y(lo) + 4}" fill="#8b95a5" font-size="12">${lo.toFixed(1)}R</text><path d="${v.map((y, i) => (i ? 'L' : 'M') + X(i) + ',' + Y(y)).join('')}" fill="none" stroke="${col}" stroke-width="2.5"/></svg>`; }
-const AT_TEST = { ALL: 'Replayed on 820 past trades (7 sessions to 30 Dec), this lost 0.13R per trade with 40% winners. Options flow, patterns and the order book were not saved, so the replay could not include them.',
+const AT_TEST = { ALL: 'Replayed on 815 past trades (7 sessions to 30 Dec), this lost 0.13R per trade with 40% winners. Options flow, patterns and the order book were not saved, so the replay could not include them.',
   AD: 'Tested on 1,535 past trades (39 sessions to 30 Dec), this lost 0.07R per trade, about the same as picking the side at random.' };
 function R_auto() {
   atLoad(); if (!S.at.midAt) { S.at.midAt = 1; atMids(); } const A = S.at, D = A.d; if (!D) return panel('Auto Trader', `<div class="note">${A.err ? 'No data yet (' + esc(A.err) + '). It appears after the engine\'s next cycle.' : 'Loading…'}</div>`);
@@ -2578,7 +2578,7 @@ function hbar(el) {
   const rg = bar.querySelector('input'); rg.value = Math.round(el.scrollLeft / over * 1000);
 }
 /* auto-update: if a newer build is deployed, reload (or offer to) so the iPad never sits on a cached version */
-const BUILD_ID = '86ab92020e';
+const BUILD_ID = '490d6df7d3';
 async function checkUpdate() {
   if (!/^https?:/.test(location.protocol)) return;
   try { const t = await (await fetch(location.pathname + '?v=' + Date.now(), { cache: 'no-store' })).text(); const m = t.match(/const BUILD_ID = '([0-9a-f]{10})'/);
