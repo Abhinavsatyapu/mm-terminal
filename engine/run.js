@@ -20,6 +20,8 @@ const STATE = process.env.STATE_DIR || path.join(__dirname, "..", "state");
 const TICKERS = (process.env.MM_TICKERS || fs.readFileSync(path.join(__dirname, "tickers.txt"), "utf8")).split(/[\s,]+/).map(s => s.trim().toUpperCase()).filter(Boolean);
 const UA = { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0 Safari/537.36", Accept: "application/json" };
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+// a damaged state file must never stop a ticker: it is ignored and rewritten
+const readJ = (f, d) => { try { return JSON.parse(fs.readFileSync(f, "utf8")); } catch { return d; } };
 const r4 = x => x == null || !isFinite(x) ? null : Math.round(x * 1e4) / 1e4;
 fs.mkdirSync(path.join(OUT, "feed"), { recursive: true }); fs.mkdirSync(HIST, { recursive: true }); fs.mkdirSync(STATE, { recursive: true });
 
@@ -113,7 +115,7 @@ async function one(t, ctxSpy, now, uw) {
   const rows = M.ladderOf(chain, now), flipInfo = M.flipOf(chain, now), terr = M.readTerrain(rows, S, flipInfo), gex = gexOf(chain, now);
   // morning ladder baseline for customer-flow (portal's flowOf)
   const bf = path.join(STATE, `ladder-${today}-${t}.json`); let base = null;
-  if (np.mins >= 575) { if (fs.existsSync(bf)) base = JSON.parse(fs.readFileSync(bf, "utf8")); else fs.writeFileSync(bf, JSON.stringify(rows)); }
+  if (np.mins >= 575) { base = readJ(bf, null); if (!base) fs.writeFileSync(bf, JSON.stringify(rows)); }
   const cflow = base ? M.flowOf(base, rows, S) : null;
   let fl = null, gai = null, bars5c = null, err = null;
   try {
@@ -146,21 +148,21 @@ async function one(t, ctxSpy, now, uw) {
   const expTab = [...new Set(chain.legs.map(o => o.expIso))].sort().slice(0, 8).map(e => { const xs = chain.legs.filter(o => o.expIso === e); const T = Math.max((xs[0].exp - now) / 365 / 864e5, 1 / 365);
     let net = 0; const byK = new Map(); for (const o of xs) { net += (o.cp === "C" ? 1 : -1) * bsGamma(S, o.K, T, o.iv) * (o.oi || 0) * 100 * S * S * 0.01; const k = byK.get(o.K) || { K: o.K, c: 0, p: 0 }; if (o.cp === "C") k.c += o.oi || 0; else k.p += o.oi || 0; byK.set(o.K, k); }
     const big = [...byK.values()].sort((a, b) => (b.c + b.p) - (a.c + a.p))[0]; const atm = xs.filter(o => o.iv > 0).sort((a, b) => Math.abs(a.K - S) - Math.abs(b.K - S))[0];
-    const em = atm ? S * atm.iv * Math.sqrt(T) : null; return { exp: e, dte: Math.round(T * 365), net: Math.round(net), strike: big ? { K: big.K, c: big.c, p: big.p, dist: r4((big.K / S - 1) * 100) } : null, atmIv: atm ? r4(atm.iv) : null, lo: em ? r4(S - em) : null, hi: em ? r4(S + em) : null }; });
+    const em = atm ? S * atm.iv * Math.sqrt(T) : null; return { exp: e, dte: Math.max(0, Math.round((Date.parse(e) - Date.parse(today)) / 864e5)), net: Math.round(net), strike: big ? { K: big.K, c: big.c, p: big.p, dist: r4((big.K / S - 1) * 100) } : null, atmIv: atm ? r4(atm.iv) : null, lo: em ? r4(S - em) : null, hi: em ? r4(S + em) : null }; });
   // intraday GEX log (for $Γ-at-spot per interval) + gamma sign by session
-  const glf = path.join(STATE, `gexlog-${today}-${t}.json`); const glog = fs.existsSync(glf) ? JSON.parse(fs.readFileSync(glf, "utf8")) : [];
+  const glf = path.join(STATE, `gexlog-${today}-${t}.json`); const glog = readJ(glf, []);
   if (gex) { glog.push([np.mins, r4(gex.norm), Math.round(gex.net), terr.callWall, terr.putWall]); fs.writeFileSync(glf, JSON.stringify(glog.slice(-200))); }
-  const gsf = path.join(STATE, `gamma-sessions-${t}.json`); let gs = fs.existsSync(gsf) ? JSON.parse(fs.readFileSync(gsf, "utf8")) : [];
+  const gsf = path.join(STATE, `gamma-sessions-${t}.json`); let gs = readJ(gsf, []);
   if (gex && np.trading) { gs = gs.filter(x => x.day !== today); gs.push({ day: today, norm: r4(gex.norm) }); gs = gs.slice(-20); fs.writeFileSync(gsf, JSON.stringify(gs)); }
   // free options flow: new volume per contract since the previous cycle, side inferred from the last trade vs bid/ask
-  const ofp = path.join(STATE, `optvol-${today}-${t}.json`); const prevV = fs.existsSync(ofp) ? JSON.parse(fs.readFileSync(ofp, "utf8")) : null; const curV = {}; const prints = [];
+  const ofp = path.join(STATE, `optvol-${today}-${t}.json`); const prevV = readJ(ofp, null); const curV = {}; const prints = [];
   const agg = { callAsk: 0, callBid: 0, callMid: 0, putAsk: 0, putBid: 0, putMid: 0 };
   for (const o of chain.legs) { const key = o.cp + o.K + o.expIso; curV[key] = o.vol || 0; if (!prevV || prevV.v[key] == null) continue; const dv = (o.vol || 0) - prevV.v[key]; if (!(dv > 0)) continue;
     const px = o.last || o.mid || 0; const prem = dv * px * 100; const spr = o.ask > o.bid && o.bid > 0 ? o.ask - o.bid : null;
     const side = spr == null ? "mid" : px >= o.ask - 0.25 * spr ? "ask" : px <= o.bid + 0.25 * spr ? "bid" : "mid"; agg[(o.cp === "C" ? "call" : "put") + side[0].toUpperCase() + side.slice(1)] += prem;
     prints.push({ c: `${o.expIso} ${o.K}${o.cp}`, cp: o.cp, K: o.K, exp: o.expIso, dv, px: r4(px), prem: Math.round(prem), side, otm: o.cp === "C" ? o.K > S : o.K < S }); }
   fs.writeFileSync(ofp, JSON.stringify({ at: now, v: curV }));
-  const dayf = path.join(STATE, `optflow-day-${today}-${t}.json`); const day = fs.existsSync(dayf) ? JSON.parse(fs.readFileSync(dayf, "utf8")) : { callAsk: 0, callBid: 0, callMid: 0, putAsk: 0, putBid: 0, putMid: 0, n: 0 };
+  const dayf = path.join(STATE, `optflow-day-${today}-${t}.json`); const day = readJ(dayf, { callAsk: 0, callBid: 0, callMid: 0, putAsk: 0, putBid: 0, putMid: 0, n: 0 });
   if (prevV) { for (const k of Object.keys(agg)) day[k] += agg[k]; day.n++; fs.writeFileSync(dayf, JSON.stringify(day)); }
   const net = x => x.callAsk + x.putBid - x.callBid - x.putAsk; // bullish premium: calls bought + puts sold − calls sold − puts bought
   const optFlow = prevV ? { windowMin: Math.round((now - prevV.at) / 6e4 * 10) / 10, cycle: { ...Object.fromEntries(Object.entries(agg).map(([k, v]) => [k, Math.round(v)])), net: Math.round(net(agg)) },
