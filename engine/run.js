@@ -9,6 +9,7 @@ const M = require("./vendor/terrain-math");
 const { nyParts } = require("./vendor/simbroker");
 const outlook = require("./outlook");
 const cycles = require("./cycles");
+const autotrade = require("./autotrade");
 const OUTS = new Map(), B5 = new Map();
 
 const OUT = process.env.OUT_DIR || path.join(__dirname, "..", "out");
@@ -202,6 +203,7 @@ async function cycle() {
   const idx = { at: new Date().toISOString(), session: nyParts(now), spy, tickers: rows, errors, sources: keyless.sources ? keyless.sources() : null };
   let mkt = null; try { const t2 = Date.now(); const c = await cycles.run({ B5, outs: OUTS, tickers: TICKERS, yahoo, np: nyParts(now), OUT }); mkt = c.reg; console.log(`cycles/grid-ML/regime ${Date.now() - t2}ms`); } catch (e) { console.error("cycles failed", e.message); }
   try { const t1 = Date.now(); const o = await outlook.run({ outs: OUTS, tickers: TICKERS, yahoo, np: nyParts(now), OUT, HIST, mkt }); idx.outlookFroze = o.froze; console.log(`outlook ${Date.now() - t1}ms${o.froze ? " — FROZEN 15:45 snapshot" : ""}`); } catch (e) { console.error("outlook failed", e.message); }
+  try { const a = await autotrade.run({ outs: OUTS, b5: B5, tickers: TICKERS, np: nyParts(Date.now()), OUT, HIST, mkt }); console.log(`auto-trader (paper): +${a.opened} opened, ${a.closed} closed, ${a.open} open`); } catch (e) { console.error("auto-trader failed", e.message); }
   fs.writeFileSync(path.join(OUT, "feed", "index.json"), JSON.stringify(idx));
   console.log(`${idx.at} ${rows.length}/${TICKERS.length} ok, ${Object.keys(errors).length} errors`, Object.entries(errors).slice(0, 5));
   return idx;
