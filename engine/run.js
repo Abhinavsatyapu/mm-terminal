@@ -12,6 +12,7 @@ const cycles = require("./cycles");
 const autotrade = require("./autotrade");
 const indexdip = require("./indexdip");
 const turntrade = require("./turntrade");
+const mldip = require("./mldip"); const FUNDS = new Set("SPY QQQ IWM SMH XLE XBI KRE TLT EWY EWZ EWJ EWT MAGS URNM DRAM SOXL SOXS KORU MUU TQQQ".split(" "));
 const farexp = require("./farexp"); const FAR_DATES = new Map();
 const OUTS = new Map(), B5 = new Map();
 
@@ -219,6 +220,7 @@ async function cycle() {
   try { const d = await indexdip.run({ yahoo, np: nyParts(Date.now()), OUT, HIST }); console.log(`index dips (paper): ${d.open} open, ${d.closed} closed`); } catch (e) { console.error("index dips failed", e.message); }
   try { const np = nyParts(Date.now()), skip = new Set(["SPY", "QQQ", "IWM"]), DD = outlook.DAILY; // daily bars were loaded for this day; only finished sessions are used
     const d = await indexdip.run({ np, OUT, HIST, name: "tickerdip", markets: TICKERS.filter(t => !skip.has(t)).map(t => ({ s: t, fut: t, name: t })), bars: t => DD.day === np.day ? (DD.data.get(t) || []).filter(b => b.day < np.day) : null, maxSpreadBp: 20, lean: true }); console.log(`ticker dips (paper): ${d.open} open, ${d.closed} closed`); } catch (e) { console.error("ticker dips failed", e.message); }
+  try { const d = await mldip.run({ np: nyParts(Date.now()), OUT, HIST, tickers: TICKERS, funds: FUNDS }); console.log(d.training ? "ML dips: training" : `ML dips (paper): ${d.open} open, ${d.closed} closed`); } catch (e) { console.error("ML dips failed", e.message); }
   { const np = nyParts(Date.now()); if (np.trading && np.mins >= 572 && np.mins < 960 && process.env.ONCE !== "1") farexp.sweep({ tickers: TICKERS, dates: FAR_DATES, day: np.day, fetchExp: async (t, d) => { const r = await yahooOpt(t, d); return r.options && r.options[0] ? yahooLegs(d, r.options[0]) : []; } }).catch(e => console.error("later expiries", e.message)); } // background, never delays a scan
   fs.writeFileSync(path.join(OUT, "feed", "index.json"), JSON.stringify(idx));
   console.log(`${idx.at} ${rows.length}/${TICKERS.length} ok, ${Object.keys(errors).length} errors`, Object.entries(errors).slice(0, 5));

@@ -29,7 +29,7 @@ async function load(dir, name) { if (STS.has(name)) return STS.get(name); let a 
   const st = [a, b].filter(Boolean).sort((x, y) => x.at < y.at ? 1 : -1)[0] || { at: "", since: new Date().toISOString(), open: [], closed: [], done: {} }; STS.set(name, st); return st; }
 async function finish(st, p, px, why, at, io) { let fund = 0; try { fund = await io.funding(p.fut, Date.parse(p.at), at) * p.side * 100; } catch { fund = null; } st.open = st.open.filter(x => x.id !== p.id); st.closed.push({ ...p, exit: r4(px), exitAt: new Date(at).toISOString(), why, funding: r4(fund), ret: r4((px / p.entry - 1) * p.side * 100 - R.feePct * 2 - (fund || 0)) }); }
 
-async function run({ yahoo, np, OUT, HIST, now = Date.now(), io = IO, name = "indexdip", markets = MK, bars = null, maxSpreadBp = Infinity, lean = false }) {
+async function run({ yahoo, np, OUT, HIST, now = Date.now(), io = IO, name = "indexdip", markets = MK, bars = null, maxSpreadBp = Infinity, lean = false, allow = null, extra = null, more = null }) {
   const dir = path.join(HIST, name); fs.mkdirSync(dir, { recursive: true }); const st = await load(dir, name), out = []; const openWin = np.trading && np.mins >= 571 && np.mins < 615;
   for (const m of markets) {
     const key = np.day + (np.mins >= 965 ? "c" : "o"), hit = CACHE.get(m.s); let B = bars ? bars(m.s) : hit && hit.key === key && now - hit.at < 30 * 60e3 ? hit.B : null;
@@ -42,13 +42,13 @@ async function run({ yahoo, np, OUT, HIST, now = Date.now(), io = IO, name = "in
       if (p && bk && openWin && np.day > p.day && !stale) { const w = exitDue(p, K); if (w) { await finish(st, p, p.side > 0 ? bk.bid : bk.ask, w, now, io); st.done[m.s] = np.day; p = null; } }
       if (p && mid) p.last = r4(mid); }
     // a signal must come from the latest finished session, and not from before the last exit day
-    const fresh = k.sig && k.day < np.day && !stale && !(st.done[m.s] && k.day < st.done[m.s]) && st.last?.[m.s] !== k.day;
+    const fresh = k.sig && (!allow || allow(m.s, k)) && k.day < np.day && !stale && !(st.done[m.s] && k.day < st.done[m.s]) && st.last?.[m.s] !== k.day;
     const wide = bk && (bk.ask / bk.bid - 1) * 1e4 > maxSpreadBp;
     if (!p && m.fut && bk && !wide && openWin && fresh) { const side = k.sig, e = side > 0 ? bk.ask : bk.bid, risk = R.stopAtr * k.atr / k.c * e; p = { id: m.s + "-" + now, s: m.s, fut: m.fut, name: m.name, side, day: np.day, sigDay: k.day, at: new Date(now).toISOString(), entry: r4(e), stop: r4(e - side * risk), rsi: r4(k.rsi), checked: Math.ceil(now / 60e3) * 60e3, last: r4(mid) }; st.open.push(p); (st.last ??= {})[m.s] = k.day; }
     const t = nextTrigger(k), f = mid ? mid / k.c : 1; // converts fund prices to futures prices
-    const past = np.trading && np.mins >= 615 && k.day < np.day; const waiting = !p && fresh && !!m.fut && !past; out.push({ ...m, day: k.day, close: r4(k.c), rsi: r4(k.rsi), ma200: r4(k.ma200), ma5: r4(k.ma5), atrPct: r4(k.atr / k.c * 100), up: k.c > k.ma200, sig: k.sig, waiting, missed: !p && fresh && past ? (wide ? "spread" : "window") : undefined, wide: !!wide, mid: r4(mid), factor: r4(f), trigger: t && { side: t.side, px: r4(t.px), ok: t.ok, drop: r4((t.px / k.c - 1) * 100) }, held: p ? K.filter(x => x.day >= p.day).length : null, chart: lean && !k.sig && !p ? undefined : K.slice(-130).map(x => [x.day, r4(x.c), r4(x.ma200), r4(x.ma5), x.sig]) });
+    const past = np.trading && np.mins >= 615 && k.day < np.day; const waiting = !p && fresh && !!m.fut && !past; out.push({ ...m, ...(extra ? extra(m.s) : {}), day: k.day, close: r4(k.c), rsi: r4(k.rsi), ma200: r4(k.ma200), ma5: r4(k.ma5), atrPct: r4(k.atr / k.c * 100), up: k.c > k.ma200, sig: k.sig, waiting, missed: !p && fresh && past ? (wide ? "spread" : "window") : undefined, wide: !!wide, mid: r4(mid), factor: r4(f), trigger: t && { side: t.side, px: r4(t.px), ok: t.ok, drop: r4((t.px / k.c - 1) * 100) }, held: p ? K.filter(x => x.day >= p.day).length : null, chart: lean && !k.sig && !p ? undefined : K.slice(-130).map(x => [x.day, r4(x.c), r4(x.ma200), r4(x.ma5), x.sig]) });
   }
   st.at = new Date(now).toISOString(); const js = JSON.stringify(st), feed = path.join(OUT, "feed"); fs.mkdirSync(feed, { recursive: true }); fs.writeFileSync(path.join(dir, "state.json"), js); fs.writeFileSync(path.join(feed, name + "-state.json"), js);
-  fs.writeFileSync(path.join(feed, name + ".json"), JSON.stringify({ at: st.at, since: st.since, paper: true, rules: R, session: np, markets: out, open: st.open, closed: st.closed.slice(-300).reverse() })); return { open: st.open.length, closed: st.closed.length };
+  fs.writeFileSync(path.join(feed, name + ".json"), JSON.stringify({ at: st.at, since: st.since, paper: true, rules: R, ...(more || {}), session: np, markets: out, open: st.open, closed: st.closed.slice(-300).reverse() })); return { open: st.open.length, closed: st.closed.length };
 }
 module.exports = { run, indicators, nextTrigger, backtest, R, _reset: () => { STS.clear(); CACHE.clear(); } };

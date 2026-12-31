@@ -1,0 +1,11 @@
+// Small ridge logistic regression (Newton steps). Simple on purpose: with a few thousand noisy trades, bigger models only memorised.
+"use strict";
+function solve(A, b) { const n = b.length, M = A.map((r, i) => [...r, b[i]]); for (let i = 0; i < n; i++) { let p = i; for (let j = i + 1; j < n; j++) if (Math.abs(M[j][i]) > Math.abs(M[p][i])) p = j; [M[i], M[p]] = [M[p], M[i]]; const d = M[i][i] || 1e-12; for (let j = i + 1; j < n; j++) { const f = M[j][i] / d; if (f) for (let k = i; k <= n; k++) M[j][k] -= f * M[i][k]; } } const x = Array(n).fill(0); for (let i = n - 1; i >= 0; i--) { let s = M[i][n]; for (let k = i + 1; k < n; k++) s -= M[i][k] * x[k]; x[i] = s / (M[i][i] || 1e-12); } return x; }
+function fit(X, y, C = 0.05) { const n = X.length, d = X[0].length, mu = Array(d).fill(0), sd = Array(d).fill(0); for (const r of X) for (let k = 0; k < d; k++) mu[k] += r[k] / n; for (const r of X) for (let k = 0; k < d; k++) sd[k] += (r[k] - mu[k]) ** 2 / n; for (let k = 0; k < d; k++) sd[k] = Math.sqrt(sd[k]) || 1;
+  const Z = X.map(r => { const o = new Float64Array(d + 1); for (let k = 0; k < d; k++) o[k] = (r[k] - mu[k]) / sd[k]; o[d] = 1; return o; }); let w = Array(d + 1).fill(0);
+  for (let it = 0; it < 12; it++) { const H = Array.from({ length: d + 1 }, () => Array(d + 1).fill(0)), g = Array(d + 1).fill(0); for (let i = 0; i < n; i++) { const z = Z[i]; let s = 0; for (let k = 0; k <= d; k++) s += w[k] * z[k]; const p = 1 / (1 + Math.exp(-s)), e = y[i] - p, v = p * (1 - p); for (let a = 0; a <= d; a++) { g[a] += e * z[a]; const q = v * z[a]; for (let b = 0; b <= a; b++) H[a][b] += q * z[b]; } }
+    for (let a = 0; a <= d; a++) { for (let b = 0; b < a; b++) H[b][a] = H[a][b]; if (a < d) { H[a][a] += 1 / C; g[a] -= w[a] / C; } } const s = solve(H, g); w = w.map((x, k) => x + s[k]); if (Math.max(...s.map(Math.abs)) < 1e-6) break; }
+  return { w, mu, sd }; }
+const prob = (m, x) => { let s = m.w[m.w.length - 1]; for (let k = 0; k < x.length; k++) s += m.w[k] * (x[k] - m.mu[k]) / m.sd[k]; return 1 / (1 + Math.exp(-s)); };
+const quant = (a, p) => { const s = [...a].sort((x, y) => x - y); return s[Math.min(s.length - 1, Math.floor(p * s.length))]; };
+module.exports = { fit, prob, quant };
