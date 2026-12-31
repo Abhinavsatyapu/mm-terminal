@@ -12,6 +12,7 @@ const cycles = require("./cycles");
 const autotrade = require("./autotrade");
 const indexdip = require("./indexdip");
 const turntrade = require("./turntrade");
+const farexp = require("./farexp"); const FAR_DATES = new Map();
 const OUTS = new Map(), B5 = new Map();
 
 const OUT = process.env.OUT_DIR || path.join(__dirname, "..", "out");
@@ -63,12 +64,16 @@ async function yahooOpt(t, date) {
 async function yahooChain(t) {
   const first = await yahooOpt(t); const S = first.quote && (first.quote.regularMarketPrice || first.quote.postMarketPrice); if (!(S > 0)) throw new Error("Yahoo: no price");
   const now = Date.now(), lim = now + 45 * 864e5; const dates = (first.expirationDates || []).filter(d => d * 1000 + 20 * 36e5 > now && d * 1000 <= lim).slice(0, 4);
+  FAR_DATES.set(t, (first.expirationDates || []).filter(d => d * 1000 + 20 * 36e5 > now && !dates.includes(d)));
   const blocks = []; for (const d of dates) { try { const res = d === (first.expirationDates || [])[0] && first.options && first.options[0] ? first : await yahooOpt(t, d); if (res.options && res.options[0]) blocks.push([d, res.options[0]]); } catch (e) { if (!blocks.length) throw e; } }
-  const legs = []; for (const [d, b] of blocks) { const expIso = new Date(d * 1000).toISOString().slice(0, 10), exp = Date.parse(expIso + "T21:00:00Z");
-    for (const [cp, rows] of [["C", b.calls || []], ["P", b.puts || []]]) for (const o of rows) { const bid = +o.bid || 0, ask = +o.ask || 0;
-      legs.push({ cp, K: +o.strike, exp, expIso, oi: +o.openInterest || 0, vol: +o.volume || 0, bid, ask, last: +o.lastPrice || 0, lastAt: (+o.lastTradeDate || 0) * 1000, mid: bid > 0 && ask >= bid ? (bid + ask) / 2 : +o.lastPrice || 0, iv: +o.impliedVolatility || null }); } }
+  const legs = blocks.flatMap(([d, b]) => yahooLegs(d, b));
   if (legs.length < 20) throw new Error("Yahoo: chain too small (" + legs.length + ")");
   return { spot: S, source: `Yahoo options (~15 min delayed) · ${blocks.length} expiries ≤45d`, legs };
+}
+function yahooLegs(d, b) { const legs = []; { const expIso = new Date(d * 1000).toISOString().slice(0, 10), exp = Date.parse(expIso + "T21:00:00Z");
+    for (const [cp, rows] of [["C", b.calls || []], ["P", b.puts || []]]) for (const o of rows) { const bid = +o.bid || 0, ask = +o.ask || 0;
+      legs.push({ cp, K: +o.strike, exp, expIso, oi: +o.openInterest || 0, vol: +o.volume || 0, bid, ask, last: +o.lastPrice || 0, lastAt: (+o.lastTradeDate || 0) * 1000, mid: bid > 0 && ask >= bid ? (bid + ask) / 2 : +o.lastPrice || 0, iv: +o.impliedVolatility || null }); } }
+  return legs;
 }
 async function cboeChain(t) { // Cboe delayed quotes: full chain incl. greeks, ~15 min delayed, CDN (works from GitHub runners)
   const r = await fetch(`https://cdn.cboe.com/api/global/delayed_quotes/options/${t}.json`, { headers: UA, signal: AbortSignal.timeout(20000) });
@@ -155,18 +160,19 @@ async function one(t, ctxSpy, now, uw) {
   const gsf = path.join(STATE, `gamma-sessions-${t}.json`); let gs = readJ(gsf, []);
   if (gex && np.trading) { gs = gs.filter(x => x.day !== today); gs.push({ day: today, norm: r4(gex.norm) }); gs = gs.slice(-20); fs.writeFileSync(gsf, JSON.stringify(gs)); }
   // free options flow: new volume per contract since the previous cycle, side inferred from the last trade vs bid/ask
-  const ofp = path.join(STATE, `optvol-${today}-${t}.json`); const prevV = readJ(ofp, null); const curV = {}; const prints = [];
+  const ofp = path.join(STATE, `optvol-${today}-${t}.json`); const prevV = readJ(ofp, null); const curV = {}; const prints = [], expAgg = {};
   const agg = { callAsk: 0, callBid: 0, callMid: 0, putAsk: 0, putBid: 0, putMid: 0 };
   for (const o of chain.legs) { const key = o.cp + o.K + o.expIso; curV[key] = o.vol || 0; if (!prevV || prevV.v[key] == null) continue; const dv = (o.vol || 0) - prevV.v[key]; if (!(dv > 0)) continue;
     const px = o.last || o.mid || 0; const prem = dv * px * 100; const spr = o.ask > o.bid && o.bid > 0 ? o.ask - o.bid : null;
     const side = spr == null ? "mid" : px >= o.ask - 0.25 * spr ? "ask" : px <= o.bid + 0.25 * spr ? "bid" : "mid"; agg[(o.cp === "C" ? "call" : "put") + side[0].toUpperCase() + side.slice(1)] += prem;
+    if (side !== "mid") { const dd = Math.round((Date.parse(o.expIso) - Date.parse(today)) / 864e5), k = dd <= 0 ? "d0" : dd <= 7 ? "d7" : "d45", e = expAgg[k] ||= [0, 0]; e[0] += prem * (side === "ask" ? 1 : -1) * (o.cp === "C" ? 1 : -1); e[1] += prem; }
     prints.push({ c: `${o.expIso} ${o.K}${o.cp}`, cp: o.cp, K: o.K, exp: o.expIso, dv, px: r4(px), prem: Math.round(prem), side, otm: o.cp === "C" ? o.K > S : o.K < S }); }
   fs.writeFileSync(ofp, JSON.stringify({ at: now, v: curV }));
   const dayf = path.join(STATE, `optflow-day-${today}-${t}.json`); const day = readJ(dayf, { callAsk: 0, callBid: 0, callMid: 0, putAsk: 0, putBid: 0, putMid: 0, n: 0 });
-  if (prevV) { for (const k of Object.keys(agg)) day[k] += agg[k]; day.n++; fs.writeFileSync(dayf, JSON.stringify(day)); }
+  if (prevV) { for (const k of Object.keys(agg)) day[k] += agg[k]; day.n++; day.exp ||= {}; for (const k in expAgg) { const e = day.exp[k] ||= [0, 0]; e[0] += expAgg[k][0]; e[1] += expAgg[k][1]; } fs.writeFileSync(dayf, JSON.stringify(day)); }
   const net = x => x.callAsk + x.putBid - x.callBid - x.putAsk; // bullish premium: calls bought + puts sold − calls sold − puts bought
   const optFlow = prevV ? { windowMin: Math.round((now - prevV.at) / 6e4 * 10) / 10, cycle: { ...Object.fromEntries(Object.entries(agg).map(([k, v]) => [k, Math.round(v)])), net: Math.round(net(agg)) },
-    day: { ...Object.fromEntries(Object.entries(day).map(([k, v]) => [k, Math.round(v)])), net: Math.round(net(day)) }, top: prints.sort((a, b) => b.prem - a.prem).slice(0, 15) } : { warming: true };
+    day: { ...Object.fromEntries(Object.entries(day).filter(([k]) => k !== "exp").map(([k, v]) => [k, Math.round(v)])), net: Math.round(net(day)) }, exp: Object.fromEntries(Object.entries(day.exp || {}).map(([k, v]) => [k, v.map(Math.round)])), top: prints.sort((a, b) => b.prem - a.prem).slice(0, 15) } : { warming: true };
   const feat = f => f && { kind: f.kind, lo: f.lo, hi: f.hi, peak: f.peak, size: Math.round(f.size) };
   const out = { symbol: t, at: new Date(now).toISOString(), spot: S, source: chain.source, gex: gex && { norm: r4(gex.norm), net: Math.round(gex.net), call: Math.round(gex.call), put: Math.round(gex.put) },
     map: { terrain: terr.terrain, loc: terr.loc, score: r4(terr.score), flip: r4(terr.flip), callWall: terr.callWall, putWall: terr.putWall, above: feat(terr.above), below: feat(terr.below), aboveDist: r4(terr.aboveDist), belowDist: r4(terr.belowDist), openAir: terr.openAir, features: terr.features.slice(0, 8).map(feat),
@@ -208,10 +214,12 @@ async function cycle() {
   let mkt = null; try { const t2 = Date.now(); const c = await cycles.run({ B5, outs: OUTS, tickers: TICKERS, yahoo, np: nyParts(now), OUT }); mkt = c.reg; console.log(`cycles/grid-ML/regime ${Date.now() - t2}ms`); } catch (e) { console.error("cycles failed", e.message); }
   try { const t1 = Date.now(); const o = await outlook.run({ outs: OUTS, tickers: TICKERS, yahoo, np: nyParts(now), OUT, HIST, mkt }); idx.outlookFroze = o.froze; console.log(`outlook ${Date.now() - t1}ms${o.froze ? " — FROZEN 15:45 snapshot" : ""}`); } catch (e) { console.error("outlook failed", e.message); }
   try { const a = await autotrade.run({ outs: OUTS, b5: B5, tickers: TICKERS, np: nyParts(Date.now()), OUT, HIST, mkt }); console.log(`auto-trader (paper): +${a.opened} opened, ${a.closed} closed, ${a.open} open`); } catch (e) { console.error("auto-trader failed", e.message); }
-  try { const a = await turntrade.run({ outs: OUTS, b5: B5, tickers: TICKERS, np: nyParts(Date.now()), OUT, HIST, mkt }); console.log(`tops & bottoms (paper): +${a.opened} opened, ${a.closed} closed, ${a.open} open`); } catch (e) { console.error("tops & bottoms failed", e.message); }
+  try { for (const t of TICKERS) { const o = OUTS.get(t); if (o) o.far = farexp.get(t, nyParts(now).day); }
+    const a = await turntrade.run({ outs: OUTS, b5: B5, tickers: TICKERS, np: nyParts(Date.now()), OUT, HIST, mkt }); console.log(`tops & bottoms (paper): +${a.opened} opened, ${a.closed} closed, ${a.open} open`); } catch (e) { console.error("tops & bottoms failed", e.message); }
   try { const d = await indexdip.run({ yahoo, np: nyParts(Date.now()), OUT, HIST }); console.log(`index dips (paper): ${d.open} open, ${d.closed} closed`); } catch (e) { console.error("index dips failed", e.message); }
   try { const np = nyParts(Date.now()), skip = new Set(["SPY", "QQQ", "IWM"]), DD = outlook.DAILY; // daily bars were loaded for this day; only finished sessions are used
     const d = await indexdip.run({ np, OUT, HIST, name: "tickerdip", markets: TICKERS.filter(t => !skip.has(t)).map(t => ({ s: t, fut: t, name: t })), bars: t => DD.day === np.day ? (DD.data.get(t) || []).filter(b => b.day < np.day) : null, maxSpreadBp: 20, lean: true }); console.log(`ticker dips (paper): ${d.open} open, ${d.closed} closed`); } catch (e) { console.error("ticker dips failed", e.message); }
+  { const np = nyParts(Date.now()); if (np.trading && np.mins >= 572 && np.mins < 960 && process.env.ONCE !== "1") farexp.sweep({ tickers: TICKERS, dates: FAR_DATES, day: np.day, fetchExp: async (t, d) => { const r = await yahooOpt(t, d); return r.options && r.options[0] ? yahooLegs(d, r.options[0]) : []; } }).catch(e => console.error("later expiries", e.message)); } // background, never delays a scan
   fs.writeFileSync(path.join(OUT, "feed", "index.json"), JSON.stringify(idx));
   console.log(`${idx.at} ${rows.length}/${TICKERS.length} ok, ${Object.keys(errors).length} errors`, Object.entries(errors).slice(0, 5));
   return idx;
