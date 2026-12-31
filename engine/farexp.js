@@ -6,7 +6,7 @@ const lean = (o, dv) => { const px = o.last || o.mid || 0, s = o.ask > o.bid && 
 function absorb(t, day, legs, now) { const p = M.get(t), same = p && p.day === day, cur = {}, r = { day, at: now, vol: cur, net: same ? p.net : 0, gross: same ? p.gross : 0, sweeps: same ? p.sweeps + 1 : 1, exps: new Set(legs.map(l => l.expIso)).size };
   for (const o of legs) { const k = o.cp + o.K + o.expIso; cur[k] = o.vol || 0; if (!same || p.vol[k] == null) continue; const dv = cur[k] - p.vol[k]; if (dv > 0) { const x = lean(o, dv); r.net += x.sgn * x.prem; r.gross += Math.abs(x.sgn) * x.prem; } } M.set(t, r); return r; }
 async function sweep({ tickers, fetchExp, dates, day, wait = 500 }) { if (busy || Date.now() < pause) return; busy = true;
-  try { for (const t of tickers) { const p = M.get(t), D = dates.get(t) || []; if (!D.length || p && p.day === day && Date.now() - p.at < GAP) continue; const legs = []; let ok = true;
+  try { for (const t of tickers) { const p = M.get(t), D = dates.get(t) || []; if (!D.length || p && p.day === day && Date.now() - p.at < (p.sweeps > 1 ? GAP : 5 * 60e3)) continue; const legs = []; let ok = true;
     for (const d of D) { try { legs.push(...await fetchExp(t, d)); } catch (e) { ok = false; if (/429|refused/i.test(e.message)) { pause = Date.now() + 10 * 60e3; return; } } await sleep(wait); }
     if (ok && legs.length) absorb(t, day, legs, Date.now()); } } finally { busy = false; } }
 const get = (t, day) => { const p = M.get(t); return p && p.day === day ? { net: Math.round(p.net), gross: Math.round(p.gross), sweeps: p.sweeps, exps: p.exps, at: p.at } : null; };
